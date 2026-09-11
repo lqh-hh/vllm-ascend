@@ -28,6 +28,7 @@ from vllm.v1.worker.sentinel.gpu_worker_sentinel import (
     WorkerSentinel as GPUWorkerSentinel,
 )
 
+import vllm_ascend.envs as envs_ascend
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import (
     MoECommType,
@@ -37,6 +38,9 @@ from vllm_ascend.ascend_forward_context import (
 )
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.distributed.eplb.eplb_state import refresh_model_routing_tables
+from vllm_ascend.distributed.parallel_state import (
+    set_v3_elastic_info_from_ep,
+)
 from vllm_ascend.platform import NPUPlatform
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.sentinel.eplb_redistribute import (
@@ -211,7 +215,9 @@ class WorkerSentinel(GPUWorkerSentinel):
                 )
             if ascend_config.get_mc2_comm_alg() == "hierarchy":
                 raise ValueError("[FT] scale_down with MC2 does not support hierarchy communication.")
-            if not hasattr(torch_npu, "npu_moe_distribute_dispatch_v2"):
+            if not envs_ascend.VLLM_ASCEND_ENABLE_MOE_DISTRIBUTE_V3 and not hasattr(
+                torch_npu, "npu_moe_distribute_dispatch_v2"
+            ):
                 raise ValueError(
                     "[FT] scale_down with MC2 requires npu_moe_distribute_dispatch_v2 (aclnn V3+). "
                     "Please upgrade the CANN/torch_npu version."
@@ -332,6 +338,8 @@ class WorkerSentinel(GPUWorkerSentinel):
             reload_experts_from_disk(model, model_state.model.moe_layers, model_config, load_config, dead_rank_experts)
         refresh_model_routing_tables(model_state)
         manager = get_ep_all2all_manager()
+        if envs_ascend.VLLM_ASCEND_ENABLE_MOE_DISTRIBUTE_V3:
+            set_v3_elastic_info_from_ep(manager.get_elastic_info())
         if not manager.has_mega_moe_buffer:
             densify_routing_tables(
                 model_state.model.moe_layers,
