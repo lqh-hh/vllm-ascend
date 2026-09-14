@@ -1109,7 +1109,8 @@ class NPUWorker(GPUWorker):
         if has_ec_transfer():
             get_ec_transfer().start_worker_services()
 
-        if self.worker_sentinel is not None:
+        # Scale-up dummy loads defer EPLB and sentinel setup to the scaling executor.
+        if self.worker_sentinel is not None and not load_dummy_weights:
             self.worker_sentinel.init_num_local_experts()
 
         if self.vllm_config.weight_transfer_config is not None:
