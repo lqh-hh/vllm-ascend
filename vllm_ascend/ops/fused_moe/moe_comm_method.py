@@ -29,7 +29,8 @@ from vllm_ascend.ascend_config import get_ascend_config, is_mega_moe_supported
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.distributed.parallel_state import get_mc2_group
+from vllm_ascend.distributed.elastic_ep.mega_moe_capture import MegaMoeCaptureState, ep_to_mc2_ranks
+from vllm_ascend.distributed.parallel_state import get_mc2_group, register_stateless_group_rank
 from vllm_ascend.ops.fused_moe import moe_utils
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEFusedExpertsInput
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput, build_mlp_compute_input
@@ -293,6 +294,8 @@ class FusedMC2CommImpl(MoECommMethod):
         self.enable_fused_mc2 = get_ascend_config().enable_fused_mc2
         if self.enable_fused_mc2 == 1 and is_mega_moe_supported():
             self.mega_moe_symm_buffer = None
+            self.mega_moe_capture_state = None
+            self.mega_moe_quant_type = None
             self.get_symm_buffer_for_mega_moe, self.mega_moe = moe_utils.load_cann_mega_moe_ops()
             # TODO(ZT-AIA): Different CANN versions accept a different set of
             # shared-expert kwargs, so snapshot the installed signature and drop
@@ -406,20 +409,27 @@ class FusedMC2CommImpl(MoECommMethod):
     ):
         params = self.mega_moe_buffer_params(dispatch_quant_mode, dispatch_quant_out_dtype)
         mc2_group = get_mc2_group()
-        # A5 has no MegaMoe rank mask and fault-tolerant scale-down is blocked.
         rank_mask_enabled = self.token_dispatcher.fault_tolerance_enabled and not is_950()
-        if rank_mask_enabled and mc2_group.ranks != get_ep_group().ranks:
-            raise ValueError("[FT] MegaMoe requires the EP and MC2 groups to have identical rank order.")
-        buffer = self.get_symm_buffer_for_mega_moe(
-            mc2_group.device_group,
-            params.pop("num_experts"),
-            params.pop("num_max_tokens_per_rank"),
-            params.pop("num_topk"),
-            **params,
-        )
+        elastic_enabled = self.token_dispatcher._elastic_ep_enabled
+        rank_map = None
         if rank_mask_enabled:
+            ep_ranks = get_ep_group().ranks
+            if mc2_group.ranks != ep_ranks and not elastic_enabled:
+                raise ValueError("[FT] MegaMoe requires the EP and MC2 groups to have identical rank order.")
+            rank_map = ep_to_mc2_ranks(ep_ranks, mc2_group.ranks)
+        with register_stateless_group_rank(mc2_group.device_group, mc2_group.rank_in_group, mc2_group.world_size):
+            buffer = self.get_symm_buffer_for_mega_moe(
+                mc2_group.device_group,
+                params.pop("num_experts"),
+                params.pop("num_max_tokens_per_rank"),
+                params.pop("num_topk"),
+                **params,
+            )
+        if rank_map is not None:
             try:
-                get_ep_all2all_manager().bind_mega_moe_buffer(buffer)
+                get_ep_all2all_manager().bind_mega_moe_buffer(buffer, rank_map)
+                if elastic_enabled:
+                    self.mega_moe_capture_state = MegaMoeCaptureState(buffer, self.moe_config.num_local_experts, rank_map)
             except Exception:
                 try:
                     buffer.destroy()
@@ -528,6 +538,13 @@ class FusedMC2CommImpl(MoECommMethod):
         # branch); assert the subtype so mypy resolves it off the base class.
         assert isinstance(self.token_dispatcher, TokenDispatcherWithMC2)
         num_tokens = fused_experts_input.hidden_states.shape[0]
+        if getattr(self.token_dispatcher, "_ft_enabled", False) and fused_experts_input.quant.quant_type not in (
+            QuantType.NONE,
+            QuantType.W8A8,
+        ):
+            raise ValueError(
+                "MegaMoe fault-tolerance expert reload supports only unquantized and W8A8 dynamic weights."
+            )
         num_max_tokens = self.token_dispatcher.max_num_tokens_per_rank
         if num_tokens > num_max_tokens:
             raise ValueError(
@@ -552,6 +569,7 @@ class FusedMC2CommImpl(MoECommMethod):
         dispatch_quant_mode, dispatch_quant_out_dtype, weight_type = moe_utils._get_cann_mega_moe_quant_settings(
             fused_experts_input.quant.quant_type
         )
+        self.mega_moe_quant_type = fused_experts_input.quant.quant_type
 
         if self.mega_moe_symm_buffer is None:
             self.mega_moe_symm_buffer = self._init_mega_moe_symm_buffer(
@@ -652,9 +670,12 @@ class FusedMC2CommImpl(MoECommMethod):
                 routed_scaling_factor = getattr(layer, "routed_scaling_factor", None)
             if routed_scaling_factor is not None and routed_scaling_factor != 1.0:
                 topk_weights = topk_weights * routed_scaling_factor
+        topk_ids = fused_experts_input.topk_ids.to(torch.int32)
+        if self.mega_moe_capture_state is not None:
+            topk_ids = self.mega_moe_capture_state.route(topk_ids)
         out, expert_tokens = self.mega_moe(
             fused_experts_input.hidden_states,
-            fused_experts_input.topk_ids.to(torch.int32),
+            topk_ids,
             topk_weights,
             weight1,
             weight2,

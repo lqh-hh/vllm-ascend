@@ -45,7 +45,7 @@ class _NpuAll2AllManager:
         self._device = device
         self._dead: set[int] = set()
         self._num_local_experts: int = 0
-        self._mega_moe_buffers: list = []
+        self._mega_moe_buffers: list[tuple[object, tuple[int, ...]]] = []
 
         # elastic_info layout: [is_scaling_down, dense ep world size,
         #  shared_expert_rank_num, num_physical_experts] + table1(orig->dense)
@@ -62,13 +62,21 @@ class _NpuAll2AllManager:
     def has_mega_moe_buffer(self) -> bool:
         return bool(self._mega_moe_buffers)
 
+    @property
+    def uses_mega_moe(self) -> bool:
+        return self.has_mega_moe_buffer
+
     @torch.inference_mode()
-    def bind_mega_moe_buffer(self, buffer) -> None:
+    def bind_mega_moe_buffer(self, buffer, ep_to_mc2: list[int] | None = None) -> None:
         """Initialize the mask before a graph captures the buffer's address."""
-        if any(bound is buffer for bound in self._mega_moe_buffers):
-            return
-        if buffer.ep_world_size != self._ep_world_size:
-            raise ValueError("[FT] MegaMoe and EP group sizes must match.")
+        rank_order = tuple(range(self._ep_world_size)) if ep_to_mc2 is None else tuple(ep_to_mc2)
+        if buffer.ep_world_size != self._ep_world_size or sorted(rank_order) != list(range(self._ep_world_size)):
+            raise ValueError("[FT] MegaMoe fault tolerance requires matching EP and MC2 rank sets.")
+        for bound, bound_order in self._mega_moe_buffers:
+            if bound is buffer:
+                if bound_order != rank_order:
+                    raise ValueError("[FT] Cannot change the rank order of a bound MegaMoe buffer.")
+                return
         if not all(
             callable(getattr(buffer, method, None))
             for method in ("clean_mask_buffer", "update_mask_buffer", "get_local_buffer_tensor")
@@ -76,8 +84,8 @@ class _NpuAll2AllManager:
             raise RuntimeError("[FT] MegaMoe requires a cann_ops_transformer build with rank-mask support.")
         buffer.clean_mask_buffer()
         for rank in sorted(self._dead):
-            buffer.update_mask_buffer(rank, True)
-        self._mega_moe_buffers.append(buffer)
+            buffer.update_mask_buffer(rank_order[rank], True)
+        self._mega_moe_buffers.append((buffer, rank_order))
 
     @torch.inference_mode()
     def update_mask(self, rank: int, masked: bool = True) -> None:
@@ -89,8 +97,8 @@ class _NpuAll2AllManager:
         else:
             self._dead.discard(rank)
         if self.has_mega_moe_buffer:
-            for buffer in self._mega_moe_buffers:
-                buffer.update_mask_buffer(rank, masked)
+            for buffer, rank_order in self._mega_moe_buffers:
+                buffer.update_mask_buffer(rank_order[rank], masked)
         else:
             self._rebuild_elastic_info()
 
@@ -114,7 +122,7 @@ class _NpuAll2AllManager:
     def clean_buffers(self) -> None:
         """Clear MegaMoe windows before the upstream retry replays dead ranks."""
         if self.has_mega_moe_buffer:
-            for buffer in self._mega_moe_buffers:
+            for buffer, _ in self._mega_moe_buffers:
                 buffer.get_local_buffer_tensor(torch.uint8).zero_()
                 buffer.clean_mask_buffer()
             self._dead.clear()
