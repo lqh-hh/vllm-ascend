@@ -32,6 +32,7 @@ from pydantic_core import ArgsKwargs
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 
+import vllm_ascend.envs as envs_ascend
 from vllm_ascend.config_utils import config
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
@@ -1142,7 +1143,7 @@ class AscendConfig:
         if fallback_for_unsupported_megamoe:
             self.enable_fused_mc2 = 0
             logger.warning_once(
-                "MegaMoe is not supported for this model config; additional_config.enable_fused_mc2 will be set to 0."
+                "Forcing MegaMoe for an unsupported model config; compatibility fallback is disabled for debugging."
             )
 
         # mlapo_keep_prefill_weights preconditions: the prefill weights are only
