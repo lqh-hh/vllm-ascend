@@ -416,6 +416,14 @@ class NPUPlatform(Platform):
         return torch.npu.max_memory_allocated(device)
 
     @classmethod
+    def get_elastic_ep_prepare_controller(cls, scaling_state):
+        if scaling_state.scale_type == "scale_up" and scaling_state.worker_type == "existing":
+            from vllm_ascend.distributed.elastic_ep.prepare_drain import AscendPrepareDrain
+
+            return AscendPrepareDrain(scaling_state)
+        return None
+
+    @classmethod
     def get_device_communicator_cls(cls) -> str:
         return "vllm_ascend.distributed.device_communicators.npu_communicator.NPUCommunicator"
 
@@ -1458,7 +1466,12 @@ def _validate_eplb_config(vllm_config: VllmConfig) -> None:
                 raise ValueError(f"Static EPLB does not support load_format={load_format!r}.")
         else:
             upstream_eplb_config = vllm_config.parallel_config.eplb_config
-            if upstream_eplb_config.communicator not in (None, "torch_gloo", "hixl", "pynccl", "nixl"):
+            if vllm_config.parallel_config.enable_elastic_ep and upstream_eplb_config.communicator in (
+                "pynccl",
+                "nixl",
+            ):
+                upstream_eplb_config.communicator = "torch_gloo"
+            if upstream_eplb_config.communicator not in (None, "torch_gloo", "hixl"):
                 raise ValueError(
                     "Async EPLB on Ascend requires the torch_gloo or hixl communicator "
                     f"but got {upstream_eplb_config.communicator!r}. "
