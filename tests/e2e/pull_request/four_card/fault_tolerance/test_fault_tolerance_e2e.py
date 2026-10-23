@@ -522,11 +522,10 @@ def test_injected_fault_retry_recovers_all_ranks(monkeypatch, tmp_path):
         _assert_correct_answers(all_ranks)
 
 
-@pytest.mark.skipif(
-    not has_npu_scale_down_capability(),
-    reason="Requires at least 4 NPUs and npu_moe_distribute_dispatch_v2 (CANN V3+) for DP=4 scale-down testing",
-)
-def test_scale_down_removes_dead_rank_and_recovers():
+@pytest.mark.skipif(not has_npu_ft_capability(), reason="Requires at least 4 NPUs for DP=4 scale-down testing")
+@pytest.mark.parametrize("moe_backend", ["mc2", "mega_moe"])
+@pytest.mark.parametrize("victim_rank", [1, DP_SIZE - 1])
+def test_scale_down_removes_dead_rank_and_recovers(monkeypatch, moe_backend, victim_rank):
     """scale_down removes the dead DP rank; survivors keep serving.
 
     SIGKILL rank 1's worker: survivors go UNHEALTHY, the victim goes DEAD.
@@ -538,7 +537,19 @@ def test_scale_down_removes_dead_rank_and_recovers():
     params are needed. After recovery every survivor must answer factual
     prompts correctly.
     """
-    victim_rank = 1
+    if moe_backend == "mc2" and not has_npu_scale_down_capability():
+        pytest.skip("MC2 scale-down requires npu_moe_distribute_dispatch_v2")
+    if moe_backend == "mega_moe":
+        if "Ascend910_93" not in torch.npu.get_device_name():
+            pytest.skip("MegaMoe scale-down requires Ascend A3")
+        pytest.importorskip("cann_ops_transformer")
+        from transformers import AutoConfig
+
+        from vllm_ascend.ascend_config import AscendConfig
+
+        model_config = SimpleNamespace(hf_text_config=AutoConfig.from_pretrained(MODEL_NAME))
+        if not AscendConfig._is_megamoe_supported_by_config(SimpleNamespace(model_config=model_config)):
+            pytest.skip("Set MODEL_NAME to a MegaMoe-compatible W8A8 checkpoint; Qwen3's 768 dimension is unsupported")
     extra_args = [
         # All reachable batches must fit MC2; 512 is the per-TP-rank MC2 limit.
         "--max-num-batched-tokens",

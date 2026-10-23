@@ -14,7 +14,6 @@
 
 import inspect
 import os
-from unittest.mock import patch
 
 import vllm_ascend.envs as envs_ascend
 from tests.ut.base import TestBase
@@ -47,9 +46,7 @@ class TestEnvVariables(TestBase):
                     self.assertEqual(getattr(envs_ascend, var_name), var_handler())
 
                     handler_source = inspect.getsource(var_handler)
-                    if var_name == "VLLM_ASCEND_FT_REPLAY_DEBUG":
-                        test_vals = ["0", "1", "2"]
-                    elif var_name in self.boolean_vars or "_strict_binary_env(" in handler_source:
+                    if var_name in self.boolean_vars or "_strict_binary_env(" in handler_source:
                         test_vals = ["1", "0"]
                     elif "int(" in handler_source or "_positive_int_env(" in handler_source:
                         test_vals = ["123", "456"]
@@ -113,17 +110,3 @@ class TestEnvVariables(TestBase):
                         os.environ.pop(var_name, None)
                     else:
                         os.environ[var_name] = original_val
-
-    def test_ft_replay_debug_defaults_off_and_rejects_invalid_modes(self):
-        name = "VLLM_ASCEND_FT_REPLAY_DEBUG"
-        with patch.dict(os.environ):
-            os.environ.pop(name, None)
-            self.assertEqual(getattr(envs_ascend, name), 0)
-            for value in ("0", "1", "2"):
-                os.environ[name] = value
-                self.assertEqual(getattr(envs_ascend, name), int(value))
-            for value in ("", "3", "-1", "true"):
-                os.environ[name] = value
-                with self.assertRaises(ValueError):
-                    getattr(envs_ascend, name)
-

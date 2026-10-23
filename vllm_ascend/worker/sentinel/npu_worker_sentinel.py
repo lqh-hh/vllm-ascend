@@ -12,7 +12,6 @@ from vllm.distributed.eplb.eplb_state import EplbModelState
 from vllm.distributed.parallel_state import (
     get_dp_group,
     get_ep_group,
-    get_pcp_group,
     get_tp_group,
 )
 from vllm.distributed.utils import set_gloo_backend_timeout
@@ -29,7 +28,6 @@ from vllm.v1.worker.sentinel.gpu_worker_sentinel import (
     WorkerSentinel as GPUWorkerSentinel,
 )
 
-import vllm_ascend.envs as envs_ascend
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import (
     MoECommType,
@@ -39,13 +37,6 @@ from vllm_ascend.ascend_forward_context import (
 )
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.distributed.eplb.eplb_state import refresh_model_routing_tables
-from vllm_ascend.distributed.parallel_state import (
-    set_v3_elastic_info_from_ep,
-)
-from vllm_ascend.ops.fused_moe.moe_distribute_v3 import (
-    clean_moe_distribute_v3_buffers,
-    trace_moe_distribute_v3_contexts,
-)
 from vllm_ascend.platform import NPUPlatform
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.sentinel.eplb_redistribute import (
@@ -131,11 +122,6 @@ class WorkerSentinel(GPUWorkerSentinel):
         self.fault_info: str | None = None
         self._fault_lock = threading.Lock()
         _sentinel = self
-        self.ft_replay_debug = envs_ascend.VLLM_ASCEND_FT_REPLAY_DEBUG
-
-    def _trace_recovery(self, stage: str) -> None:
-        if self.ft_replay_debug:
-            logger.info("[FT_REPLAY] %s", stage)
 
     def query_mask(self, ft_request: FaultToleranceRequest) -> dict:
         """Report the dead-rank mask (upstream convention: 0=live, 1=dead)."""
@@ -143,40 +129,17 @@ class WorkerSentinel(GPUWorkerSentinel):
 
     def reset_device(self) -> None:
         """Stop and restart the NPU, then rebuild the process groups."""
-        trace_moe_distribute_v3_contexts("before_reset_cached", read_device=False)
-        self._trace_recovery("reset.begin")
         NPUPlatform.set_device(self.device)
         torch_npu.npu.stop_device(self.device.index)
-        self._trace_recovery("reset.device_stopped")
         torch_npu.npu.restart_device(self.device.index)
-        self._trace_recovery("reset.device_restarted")
         torch_npu.distributed.reinit_process_group(None, False)
-        self._trace_recovery("reset.groups_reinitialized; device_sync.begin")
         torch.npu.synchronize()
-        self._trace_recovery("reset.device_sync.done")
-        trace_moe_distribute_v3_contexts("after_reset", read_device=True)
-        if self.ft_replay_debug and self.worker.use_v2_model_runner:
-            graph_manager = getattr(self.worker.model_runner, "cudagraph_manager", None)
-            if graph_manager is not None:
-                graph_manager.ft_replay_debug = self.ft_replay_debug
 
     def retry(self, ft_request: FaultToleranceRequest):
         # Reset first so hung device collectives are aborted, then run the
         # upstream retry and clear the fault flag once the groups are rebuilt.
         self.reset_device()
         super().retry(ft_request)
-        if envs_ascend.VLLM_ASCEND_ENABLE_MOE_DISTRIBUTE_V3 and not use_cann_megamoe(self.worker.vllm_config):
-            # The rebuilt CPU groups contain only survivors. Wait until every
-            # peer has stopped old device work before clearing its CCL window,
-            # then wait for all clears before any rank replays the model.
-            groups = (get_dp_group(), get_pcp_group(), get_tp_group())
-            for group in groups:
-                if group.world_size > 1:
-                    torch.distributed.barrier(group=group.cpu_group)
-            clean_moe_distribute_v3_buffers()
-            for group in groups:
-                if group.world_size > 1:
-                    torch.distributed.barrier(group=group.cpu_group)
         if use_cann_megamoe(self.worker.vllm_config):
             # Publish the mask and buffer cleanup before a different stream
             # can replay the captured graph.
@@ -200,11 +163,7 @@ class WorkerSentinel(GPUWorkerSentinel):
         dummy-batch runnability check on top.
         """
         self._validate_scale_down_preconditions()
-        if self.ft_replay_debug:
-            logger.info("[FT_REPLAY] scale_down.begin request_id=%s", ft_request.request_id)
         super().scale_down(ft_request)
-        trace_moe_distribute_v3_contexts("after_scale_down_mapping", read_device=True)
-        self._trace_recovery("scale_down.base_recovery.done; dummy_batch.begin")
 
         # Verify the redistributed model is runnable before reporting healthy.
         parallel_config = self.worker.parallel_config
@@ -221,9 +180,7 @@ class WorkerSentinel(GPUWorkerSentinel):
             tp_group.cpu_timeout = timeout
         self.worker.execute_dummy_batch()
         self.activate_cpu_group_timeouts(ft_request)
-        self._trace_recovery("scale_down.dummy_batch.returned; device_sync.begin")
         torch.npu.synchronize()
-        self._trace_recovery("scale_down.device_sync.done")
         logger.info("[FT] Ascend scale_down validation complete; worker is ready for the engine recovery vote.")
 
     def _validate_scale_down_preconditions(self) -> None:
@@ -255,9 +212,7 @@ class WorkerSentinel(GPUWorkerSentinel):
                 )
             if ascend_config.get_mc2_comm_alg() == "hierarchy":
                 raise ValueError("[FT] scale_down with MC2 does not support hierarchy communication.")
-            if not envs_ascend.VLLM_ASCEND_ENABLE_MOE_DISTRIBUTE_V3 and not hasattr(
-                torch_npu, "npu_moe_distribute_dispatch_v2"
-            ):
+            if not hasattr(torch_npu, "npu_moe_distribute_dispatch_v2"):
                 raise ValueError(
                     "[FT] scale_down with MC2 requires npu_moe_distribute_dispatch_v2 (aclnn V3+). "
                     "Please upgrade the CANN/torch_npu version."
@@ -378,8 +333,6 @@ class WorkerSentinel(GPUWorkerSentinel):
             reload_experts_from_disk(model, model_state.model.moe_layers, model_config, load_config, dead_rank_experts)
         refresh_model_routing_tables(model_state)
         manager = get_ep_all2all_manager()
-        if envs_ascend.VLLM_ASCEND_ENABLE_MOE_DISTRIBUTE_V3:
-            set_v3_elastic_info_from_ep(manager.get_elastic_info())
         if not manager.has_mega_moe_buffer:
             densify_routing_tables(
                 model_state.model.moe_layers,
