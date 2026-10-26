@@ -1484,6 +1484,11 @@ def _validate_eplb_config(vllm_config: VllmConfig) -> None:
                     "action: forcing asynchronous EPLB."
                 )
                 upstream_eplb_config.use_async = True
+            if vllm_config.parallel_config.enable_elastic_ep:
+                from vllm_ascend.patch.platform.patch_eplb import _clear_auto_selected
+
+                upstream_eplb_config.communicator = "torch_gloo"
+                _clear_auto_selected(upstream_eplb_config)
 
 
 def _validate_direct_reload_config(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:

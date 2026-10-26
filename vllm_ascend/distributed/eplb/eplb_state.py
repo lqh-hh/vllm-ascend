@@ -659,19 +659,29 @@ class AscendEplbState(_eplb_state.EplbState):
     def get_rank_node_ids(self) -> np.ndarray:
         """Return cached node ordinals in stage-local EPLB rank order."""
         rank_node_ids = getattr(self, "_rank_node_ids", None)
-        cpu_group = get_eplb_group().cpu_group
-        if rank_node_ids is not None and len(rank_node_ids) == cpu_group.size():
-            # Elastic EP changes the member count, so a stale cache fails this
-            # size check and is re-discovered.
+        if rank_node_ids is not None:
             return rank_node_ids
-        num_ranks = cpu_group.size()
-        # Gather hostnames as strings: the upstream shared-memory probe returns
-        # an all-zero mask across containers / stateless groups, and a hashed
-        # key would risk collisions. Ranks on the same host share a node ordinal.
-        hostnames: list[str] = ["" for _ in range(num_ranks)]
-        torch.distributed.all_gather_object(hostnames, socket.gethostname(), group=cpu_group)
-        ordinals = {hostname: ordinal for ordinal, hostname in enumerate(sorted(set(hostnames)))}
-        rank_node_ids = np.array([ordinals[hostname] for hostname in hostnames], dtype=np.int64)
+
+        group = get_eplb_group()
+        # Stateless groups have their own rank space, independent of torch's
+        # default group. Use the store group so node discovery reads that rank.
+        node_group = getattr(group, "tcp_store_group", None)
+        if node_group is None:
+            node_group = group.cpu_group
+        num_ranks = group.cpu_group.size()
+        rank_node_ids = np.full(num_ranks, -1, dtype=np.int64)
+        next_node_id = 0
+        for source_rank in range(num_ranks):
+            if rank_node_ids[source_rank] >= 0:
+                continue
+            same_node = np.asarray(
+                in_the_same_node_as(node_group, source_rank),
+                dtype=bool,
+            )
+            if same_node.shape != (num_ranks,) or not same_node[source_rank]:
+                raise RuntimeError("EPLB node discovery returned an invalid rank mask")
+            rank_node_ids[same_node] = next_node_id
+            next_node_id += 1
         self._rank_node_ids = rank_node_ids
         return rank_node_ids
 
