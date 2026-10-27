@@ -93,6 +93,7 @@ def test_mc2_elastic_info_stays_dense_and_keeps_its_address():
     address = info.data_ptr()
     manager.set_num_local_physical_experts(8)
     manager.update_mask(1)
+    manager.disconnect_ranks([1])
     manager.clean_buffers()
     assert info.tolist() == [1, 3, 0, 24, 0, -1, 1, 2, 0, 2, 3, -1]
     assert manager.get_elastic_info().data_ptr() == address
