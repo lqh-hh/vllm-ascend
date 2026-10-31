@@ -28,6 +28,14 @@
 
 # What's Patched and how it works:
 # --------------------------------
+# * platform/patch_elastic_ep.py:
+#   Target: DPAsyncMPClient._eep_commit_pause_mode.
+#   Why: MegaMoe restore preserves serving graphs and KV cache across commit.
+#   How: Use keep only when the prepared operation enabled local capture;
+#        retain upstream pause selection for other operations.
+#   Related PR: No upstream platform hook for commit pause selection yet.
+#   Future plan: Replace this wrapper with a platform capability hook.
+# --------------------------------
 # * platform/patch_dp_supervisor.py:
 #   Target: vllm.entrypoints.launchers.dp_supervisor._build_device_ids.
 #   Why: Multi-port external load balancing assigns too few devices to each
