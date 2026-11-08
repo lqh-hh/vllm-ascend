@@ -17,6 +17,8 @@ from vllm.distributed import get_dp_group, get_ep_group, get_tp_group
 from vllm.distributed.elastic_ep.elastic_execute import ElasticEPScalingExecutor
 from vllm.distributed.elastic_ep.standby_state import (
     get_standby_dp_group,
+    get_standby_ep_group,
+    get_standby_world_group,
     pop_standby_groups,
 )
 from vllm.distributed.parallel_state import _replace_active_groups
@@ -494,6 +496,19 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
             coord_store_port=reconfig_request.coord_store_port,
         )
 
+    def _prepare_eplb_communicator(self, eplb_group) -> None:
+        # Current upstream has no _create_backend_standby_groups hook.
+        for group in (get_standby_world_group(), get_standby_dp_group(), get_standby_ep_group(), eplb_group):
+            register_stateless_coordinator_pgs(group)
+        super()._prepare_eplb_communicator(eplb_group)
+
+    def _destroy_retired_groups(self, groups) -> None:
+        try:
+            for group in groups:
+                unregister_stateless_coordinator_pgs(group)
+        finally:
+            super()._destroy_retired_groups(groups)
+
     def stage_standby_moe_quant_methods(self, all2all_manager) -> None:
         # MegaMoe keeps the quant methods referenced by the existing graphs.
         if not self._mega_moe_precommit_capture:
@@ -541,91 +556,41 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
                 new_dp_size=new_dp_size,
             )
 
-    def _prepare_eplb_communicator(self, eplb_group) -> None:
-        # Adapt PR #144's standby registration to the current upstream hook.
-        if eplb_group is not None:
-            register_stateless_coordinator_pgs(eplb_group)
-        super()._prepare_eplb_communicator(eplb_group)
-
-    def _prepare_standby_groups(
-        self,
-        reconfig_request: ReconfigureDistributedRequest,
-        use_all2all: bool,
-    ) -> None:
-        super()._prepare_standby_groups(reconfig_request, use_all2all)
-        new_dp_size = reconfig_request.new_data_parallel_size
-        new_world_size_across_dp = self.worker.vllm_config.parallel_config.world_size * new_dp_size
-        # Register the standby EPLB group: its torch PGs are consumed through
-        # torch.distributed module-level APIs. Paired with _destroy_retired_groups.
-        standby_eplb_group = get_standby_eplb_group()
-        if standby_eplb_group is not None:
-            register_stateless_coordinator_pgs(standby_eplb_group)
-        # Create the MC2 standby group after the upstream groups (boot order).
-        create_ascend_standby_groups(
-            new_dp_size=new_dp_size,
-            new_world_size_across_dp=new_world_size_across_dp,
-            master_ip=reconfig_request.new_data_parallel_master_ip,
-            coord_store_port=reconfig_request.coord_store_port,
-        )
-
     def _release_cuda_graphs(self) -> None:
-        runner = self.worker.model_runner
-        if runner.ubatch_runner is not None:
+        if isinstance(self.worker.model_runner.model, UBatchWrapper):
             raise RuntimeError("DBO is not yet supported in elastic EP")
 
-        speculator = runner.speculator
-        graph_managers: list[CudaGraphManager] = []
-        if runner.cudagraph_manager is not None:
-            graph_managers.append(runner.cudagraph_manager)
-        for attr in vars(speculator).values() if speculator else ():
-            if isinstance(attr, CudaGraphManager):
-                graph_managers.append(attr)
-        for manager in graph_managers:
-            manager.release_graphs()
-
         ACLGraphWrapper.clear_all_graphs()
-        graph_pool = ACLGraphWrapper.get_graph_pool()
 
         torch.compiler.reset()
         with set_current_vllm_config(self.worker.vllm_config):
-            reset_compile_wrapper(runner.get_model())
-            if draft_model := getattr(speculator, "model", None):
-                reset_compile_wrapper(draft_model)
+            reset_compile_wrapper(self.worker.model_runner.get_model())
 
         reset_graph_params()
 
-        # All model and draft managers must re-capture into the same fresh pool.
-        for manager in graph_managers:
-            if manager.pool is not None:
-                manager.pool = graph_pool
-
-        mgr = runner.cudagraph_manager
+        mgr = self.worker.model_runner.cudagraph_manager
         if mgr is not None:
+            mgr.graphs.clear()
+            mgr._graphs_captured = False
+            # NPU graph pools cache old allocations; a fresh pool is
+            # required before re-capture (NPUCachingAllocator.cpp:2106).
+            mgr.pool = current_platform.graph_pool_handle()
             if hasattr(mgr, "capture_sizes"):
                 capture_sizes = mgr.capture_sizes
-                if runner.use_aclgraph:
+                if self.worker.model_runner.use_aclgraph:
                     set_graph_params(capture_sizes)
-                    if runner.speculative_config:
+                    if self.worker.model_runner.speculative_config:
                         set_draft_graph_params(capture_sizes)
 
         gc.collect()
         torch.npu.synchronize()
         torch.npu.empty_cache()
 
-    def _destroy_retired_groups(self, groups: tuple[GroupCoordinator | None, ...]) -> None:
-        # Drop retired stateless groups from torch's _world before their PGs
-        # are destroyed; unregistration must never skip the actual destroy.
-        try:
-            for group in groups:
-                if isinstance(group, StatelessGroupCoordinator):
-                    unregister_stateless_coordinator_pgs(group)
-        finally:
-            super()._destroy_retired_groups(groups)
-
     def switch_and_remove(self) -> None:
         super().switch_and_remove()
         retired_mc2 = _replace_ascend_active_groups(mc2=None)
         if retired_mc2 is not None:
+            unregister_stateless_coordinator_pgs(retired_mc2)
             retired_mc2.destroy()
 
     def _activate_ascend_standby_groups(self):
