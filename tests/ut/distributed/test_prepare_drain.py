@@ -114,6 +114,7 @@ def test_prepare_consensus_and_ft_pause_use_normal_dp_sync(monkeypatch, ready, c
 def test_prepare_waits_for_worker_startup_without_rechecking_a_busy_store(monkeypatch):
     state = SimpleNamespace(
         _ensure_new_dp_group=MagicMock(return_value=False),
+        worker_type="existing",
         _prepare_workers=MagicMock(side_effect=[False, True]),
         _prepare_future=None,
         _collective_rpc=MagicMock(return_value=[False]),
@@ -276,7 +277,7 @@ def drain_state(monkeypatch):
             _ensure_new_dp_group=MagicMock(return_value=True),
             _prepare_future=None,
             _prepare_executor=pool,
-            reconfig_request=SimpleNamespace(operation_id="restore"),
+            reconfig_request=SimpleNamespace(operation_id="restore", replace_dp_ranks=None),
             old_dp_group=SimpleNamespace(size=lambda: 2),
             _collective_rpc=MagicMock(return_value=[True]),
         )
@@ -285,6 +286,28 @@ def drain_state(monkeypatch):
         assert not state._prepare_workers()
         state._collective_rpc.reset_mock()
         yield drain, state, progress
+
+
+def test_retiring_rank_drains_only_the_old_group(drain_state, monkeypatch):
+    drain, state, _ = drain_state
+    state.worker_type = "retiring"
+    state.reconfig_request.replace_dp_ranks = [1]
+    state._ensure_new_dp_group.reset_mock()
+    drain.begin()
+
+    def gather(outputs, local, *, group):
+        assert group is state.old_dp_group
+        for output in outputs:
+            output.copy_(local)
+
+    monkeypatch.setattr(torch.distributed, "all_gather", gather)
+    barrier = MagicMock()
+    monkeypatch.setattr(torch.distributed, "barrier", barrier)
+    assert state._prepare_workers()
+    state._ensure_new_dp_group.assert_not_called()
+    state._collective_rpc.assert_not_called()
+    barrier.assert_called_once_with(group=state.old_dp_group)
+    assert state.engine_core.engines_running
 
 
 def test_pending_result_wait_keeps_engine_available_for_boundary_exchange(drain_state, monkeypatch):

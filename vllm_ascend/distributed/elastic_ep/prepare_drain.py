@@ -40,6 +40,8 @@ class AscendPrepareDrain:
         return request.operation_id if request is not None else ""
 
     def prepare_workers(self) -> bool:
+        if self.state.worker_type == "retiring":
+            return self.progress()
         if not self._workers_prepared:
             if not self.state._ensure_new_dp_group():
                 return False
@@ -87,11 +89,12 @@ class AscendPrepareDrain:
         state = self.state
         return (
             state.scale_type == "scale_up"
-            and state.worker_type == "existing"
             and state.state is ScaleUpExistingEngineState.PREPARE
-            and self._workers_prepared
-            and self._capture_enabled is True
             and not self.draining
+            and (
+                state.worker_type == "retiring"
+                or (state.worker_type == "existing" and self._workers_prepared and self._capture_enabled is True)
+            )
         )
 
     def begin(self) -> None:
@@ -176,7 +179,15 @@ class AscendPrepareDrain:
                 return False
             self._quiesced = True
         try:
-            self.state._collective_rpc("elastic_ep_execute", args=("finalize_precommit_prepare", self._operation_id))
+            if self.state.worker_type != "retiring":
+                self.state._collective_rpc(
+                    "elastic_ep_execute", args=("finalize_precommit_prepare", self._operation_id)
+                )
+            request = self.state.reconfig_request
+            if request is not None and request.replace_dp_ranks:
+                # Retiring workers still serve on the old DP group and must
+                # restart the old inference cadence alongside the retained ones.
+                torch.distributed.barrier(group=self.state.old_dp_group)
         finally:
             # Resume every old rank with the same EngineCore sync cadence.
             self.engine.step_counter = 0

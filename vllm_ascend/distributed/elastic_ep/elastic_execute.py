@@ -62,6 +62,7 @@ from vllm_ascend.ops.fused_moe.moe_comm_method import (
 )
 from vllm_ascend.ops.fused_moe.moe_utils import _get_cann_mega_moe_quant_settings
 from vllm_ascend.quantization.quant_type import QuantType
+from vllm_ascend.worker.sentinel.eplb_redistribute import reload_experts_from_disk
 
 _PATCH_LOCK = threading.Lock()
 
@@ -275,7 +276,10 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
     ) -> bool:
         self._mega_moe_precommit_capture = self._is_mega_moe_restore(reconfig_request)
         self._capture_bootstrap_mapping = None
+        self._replacement_mega_moe_buffer = None
         enabled = self._mega_moe_precommit_capture
+        if reconfig_request.replace_dp_ranks and not enabled:
+            raise RuntimeError("Rank replacement requires graph-stable MegaMoe fault recovery")
         store = self._capture_store(reconfig_request)
         store.set(
             self._capture_key(reconfig_request.operation_id, "enabled"),
@@ -441,11 +445,14 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
         assert request.new_data_parallel_size == dp_group.world_size
         existing, new = self.scale_up_members(old_dp_size, request.new_data_parallel_size)
 
-        # FT preserves physical slots. Clone the live table and fill only the
-        # holes with the actual weight sender's mapping; serving stays untouched.
+        # Preserve the placement of serving and retiring ranks. Only failed
+        # slots inherit donor placement. Replacements load their old placement
+        # from the checkpoint, including experts only available on that rank.
         bootstrap_mapping = physical_to_logical.clone()
         rank_slots = bootstrap_mapping.view(physical_to_logical.shape[0], dp_group.world_size, -1)
         for rank in new:
+            if rank in (request.replace_dp_ranks or ()):
+                continue
             source = upstream_elastic_execute.scale_up_source_rank(existing, new, rank)
             rank_slots[:, rank].copy_(rank_slots[:, source])
         self._capture_bootstrap_mapping = bootstrap_mapping
@@ -544,8 +551,20 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
         # old and new ranks enter them in one deterministic order.
         self.materialize_new_communication_groups()
         group = get_standby_mc2_group()
+        assert group is not None
         comm = self._mega_moe_comm()
-        comm.mega_moe_capture_state.update_context(group)
+        state = comm.mega_moe_capture_state
+        if reconfig_request.replace_dp_ranks:
+            buffer = comm._init_mega_moe_symm_buffer(
+                state.buffer.dispatch_quant_mode,
+                state.buffer.dispatch_quant_out_dtype,
+                is_decode_only_node=_is_decode_only_node(self.worker.vllm_config),
+                standby_group=group,
+            )
+            state.validate_prepared_context(buffer)
+            self._replacement_mega_moe_buffer = buffer
+        else:
+            state.update_context(group)
         self._synchronize_capture_context_rendezvous(group, "existing MegaMoe")
 
     def transfer_weights(self, old_dp_size: int, new_dp_size: int) -> None:
@@ -818,6 +837,25 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
 
         self._prepare_new_mega_moe_capture(moe_modules)
 
+        if parallel_config.data_parallel_rank in (reconfig_request.replace_dp_ranks or ()):
+            self._reload_replacement_experts(mapping)
+
+    def _reload_replacement_experts(self, mapping: torch.Tensor) -> None:
+        ep_group = get_ep_group()
+        local_slots = mapping.shape[1] // ep_group.world_size
+        start = ep_group.rank_in_group * local_slots
+        placement = mapping[:, start : start + local_slots].tolist()
+        reassignments = {(layer, expert) for layer, experts in enumerate(placement) for expert in experts}
+        if any(expert < 0 for _, expert in reassignments):
+            raise RuntimeError("A replacing rank must have a complete expert placement")
+        reloaded = reload_experts_from_disk(
+            self.worker.get_model(),
+            self.worker.vllm_config.model_config.model,
+            reassignments,
+        )
+        if reloaded != len(reassignments):
+            raise RuntimeError("Replacement expert reload did not cover its placement")
+
     def warmup_new_worker(self) -> None:
         if not getattr(self, "_mega_moe_precommit_capture", False):
             return
@@ -851,6 +889,13 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
                 retired = self._switch_and_prepare_capture_restore_scale_up()
                 retired_mc2 = self._activate_ascend_standby_groups()
                 retired = (*retired, retired_mc2) if retired_mc2 is not None else retired
+                request = self.reconfig_request
+                if request is not None and request.replace_dp_ranks:
+                    buffer = self._replacement_mega_moe_buffer
+                    if buffer is None:
+                        raise RuntimeError("The standby MegaMoe context is missing")
+                    comm.mega_moe_capture_state.adopt_prepared_context(buffer)
+                    self._replacement_mega_moe_buffer = None
             else:
                 if not getattr(self, "_mega_moe_precommit_capture_done", False):
                     raise RuntimeError("New-rank MegaMoe capture has not completed")

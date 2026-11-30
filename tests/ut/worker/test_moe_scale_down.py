@@ -76,7 +76,12 @@ def test_expert_reload_updates_mega_moe_packed_scales_without_replacing_storage(
         patch("vllm_ascend.worker.sentinel.eplb_quant_schemes.torch_npu.npu_format_cast", side_effect=lambda x, _: x),
         patch.object(torch.npu, "synchronize"),
     ):
-        _reload_local_slots([layer], {(0, 0): 0}, {(0, 0): tensors})
+        for value in vars(layer).values():
+            if isinstance(value, list):
+                value.append(torch.empty_like(value[0]))
+        _reload_local_slots([layer], {(0, 0): [0, 1]}, {(0, 0): tensors})
+    torch.testing.assert_close(layer.w13_weight_list[0], layer.w13_weight_list[1])
+    torch.testing.assert_close(layer.fused_w1_scale_list[0], layer.fused_w1_scale_list[1])
     assert layer.w13_weight_list[0].data_ptr() == weight_address
     assert layer.fused_w1_scale_list[0].data_ptr() == scale_address
     assert layer.w13_weight_list[0][0].tolist() == [2, 2, 2, 3, 3, 3]

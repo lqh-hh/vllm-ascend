@@ -67,7 +67,7 @@ def _patch_frontend_scale_up_validation() -> None:
 def _init_scaling_state(self, *args, **kwargs):
     _original_scaling_state_init(self, *args, **kwargs)
     self.prepare_controller = None
-    if self.scale_type == "scale_up" and self.worker_type == "existing":
+    if self.scale_type == "scale_up" and self.worker_type in ("existing", "retiring"):
         from vllm_ascend.distributed.elastic_ep.prepare_drain import AscendPrepareDrain
 
         self.prepare_controller = AscendPrepareDrain(self)

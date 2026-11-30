@@ -70,6 +70,40 @@ class MegaMoeCaptureState:
         self.buffer.clean_mask_buffer()
 
     @torch.inference_mode()
+    def adopt_prepared_context(self, buffer) -> None:
+        """Move a prepared communicator into the tensors used by the old graphs."""
+        old = self.buffer
+        old.context.copy_(buffer.context)
+        # Keep the buffer object and tensor addresses used by captured forwards.
+        # The prepared manager owns the links and local buffer in the copied context.
+        old._ctx_manager, buffer._ctx_manager = buffer._ctx_manager, old._ctx_manager
+        old.group = buffer.group
+        old.group_name = buffer.group_name
+
+    def validate_prepared_context(self, buffer) -> None:
+        old = self.buffer
+        if (
+            buffer.context.shape != old.context.shape
+            or buffer.context.dtype != old.context.dtype
+            or buffer.context.device != old.context.device
+            or old.mask_buffer is None
+            or any(
+                getattr(buffer, name) != getattr(old, name)
+                for name in (
+                    "rank_id",
+                    "ep_world_size",
+                    "ccl_buffer_size",
+                    "num_experts",
+                    "num_max_tokens_per_rank",
+                    "max_recv_token_num",
+                    "topo_type",
+                    "rank_num_per_server",
+                )
+            )
+        ):
+            raise RuntimeError("Replacement MegaMoe context does not match the captured graph")
+
+    @torch.inference_mode()
     def update_context(self, mc2_group) -> None:
         buffer = self.buffer
         if mc2_group.world_size != buffer.ep_world_size or mc2_group.rank_in_group != buffer.rank_id:

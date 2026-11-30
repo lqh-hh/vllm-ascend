@@ -22,6 +22,34 @@ def make_capture_state(rank_map=None):
     return MegaMoeCaptureState(buffer, 4, rank_map or [0, 1, 2, 3])
 
 
+def test_prepared_replacement_changes_context_only_at_commit():
+    state = make_capture_state()
+    old = state.buffer
+    standby = make_capture_state().buffer
+    for buffer in (old, standby):
+        buffer.num_max_tokens_per_rank = 128
+        buffer.max_recv_token_num = 512
+        buffer._ctx_manager = object()
+        buffer.group = object()
+        buffer.group_name = ""
+    old_manager = old._ctx_manager
+    standby_manager = standby._ctx_manager
+    old_context = old.context
+    old_mask = old.mask_buffer
+    standby.context.fill_(7)
+
+    state.validate_prepared_context(standby)
+    assert not old_context.any()
+
+    state.adopt_prepared_context(standby)
+    assert state.buffer is old
+    assert old.context is old_context
+    assert old.mask_buffer is old_mask
+    assert old._ctx_manager is standby_manager
+    assert standby._ctx_manager is old_manager
+    assert old_context.tolist() == [7] * 8
+
+
 def test_middle_rank_routing_and_capture_switch_preserve_storage():
     state = make_capture_state([0, 1, 3, 2])
     ids = torch.tensor([[0, 4, 8, 12], [3, 7, 11, 15]])

@@ -62,7 +62,7 @@ def test_reconfiguration_uses_live_runner_dp_properties():
     assert (runner.dp_size, runner.dp_rank) == (4, 1)
 
 
-def _capture_mapping_executor(monkeypatch, width, dead_ranks):
+def _capture_mapping_executor(monkeypatch, width, dead_ranks, replace_ranks=()):
     executor, worker = _executor_and_worker()
     mapping = torch.arange(width).reshape(1, width)
     model_state = SimpleNamespace(
@@ -78,7 +78,8 @@ def _capture_mapping_executor(monkeypatch, width, dead_ranks):
     executor._capture_old_dp_size = 4 - len(dead_ranks)
     executor.reconfig_request = SimpleNamespace(
         new_data_parallel_size=4,
-        existing_dp_ranks=[rank for rank in range(4) if rank not in dead_ranks],
+        existing_dp_ranks=[rank for rank in range(4) if rank not in dead_ranks and rank not in replace_ranks],
+        replace_dp_ranks=replace_ranks,
     )
     module = "vllm_ascend.distributed.elastic_ep.elastic_execute"
     monkeypatch.setattr(f"{module}.get_dp_group", lambda: SimpleNamespace(world_size=4, dead_dp_ranks=dead_ranks))
@@ -89,17 +90,20 @@ def _capture_mapping_executor(monkeypatch, width, dead_ranks):
 
 
 @pytest.mark.parametrize(
-    "width,dead_ranks,expected",
+    "width,dead_ranks,replace_ranks,expected",
     [
-        (8, {2}, [0, 1, 2, 3, 0, 1, 6, 7]),
-        (8, {1, 3}, [0, 1, 0, 1, 4, 5, 4, 5]),
-        (8, {0}, [2, 3, 2, 3, 4, 5, 6, 7]),
-        (8, {0, 2, 3}, [2, 3, 2, 3, 2, 3, 2, 3]),
-        (16, {1}, [0, 1, 2, 3, 0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15]),
+        (8, {2}, (), [0, 1, 2, 3, 0, 1, 6, 7]),
+        (8, {1, 3}, (), [0, 1, 0, 1, 4, 5, 4, 5]),
+        (8, {0}, (), [2, 3, 2, 3, 4, 5, 6, 7]),
+        (8, {0}, (1,), [4, 5, 2, 3, 4, 5, 6, 7]),
+        (8, {0, 2, 3}, (), [2, 3, 2, 3, 2, 3, 2, 3]),
+        (16, {1}, (), [0, 1, 2, 3, 0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15]),
     ],
 )
-def test_capture_broadcast_preserves_survivors_and_serving_mapping(monkeypatch, width, dead_ranks, expected):
-    executor, state, broadcast = _capture_mapping_executor(monkeypatch, width, dead_ranks)
+def test_capture_broadcast_preserves_survivors_and_serving_mapping(
+    monkeypatch, width, dead_ranks, replace_ranks, expected
+):
+    executor, state, broadcast = _capture_mapping_executor(monkeypatch, width, dead_ranks, replace_ranks)
     original = state.physical_to_logical_map
     snapshot = original.clone()
 
@@ -258,7 +262,7 @@ def test_mega_middle_restore_exchanges_capture_decision(monkeypatch, quant_type,
     values = {}
     store = SimpleNamespace(set=values.__setitem__, get=values.__getitem__)
     monkeypatch.setattr(executor, "_capture_store", lambda request: store)
-    request = SimpleNamespace(new_data_parallel_size=4, operation_id="mega-restore")
+    request = SimpleNamespace(new_data_parallel_size=4, operation_id="mega-restore", replace_dp_ranks=None)
     enabled = quant_type in (QuantType.NONE, QuantType.W8A8)
     assert executor._publish_capture_decision(request, old_dp_size=3) is enabled
     assert executor._mega_moe_precommit_capture is enabled

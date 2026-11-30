@@ -96,7 +96,7 @@ def _slot_tensor(layer: torch.nn.Module, attr: str, slot: int) -> torch.Tensor:
 
 def _reload_local_slots(
     routed_layers: list,
-    local_slots: dict[tuple[int, int], int],
+    local_slots: dict[tuple[int, int], list[int]],
     expert_weights: dict[tuple[int, int], dict[str, torch.Tensor]],
 ) -> int:
     """Reload all local (layer, expert) pairs in scheme-uniform chunks.
@@ -106,14 +106,14 @@ def _reload_local_slots(
     scheme needs no change here.
     """
     groups: dict[tuple, list[tuple[int, int]]] = {}
-    for (layer_idx, logical_id), slot in sorted(local_slots.items()):
+    for (layer_idx, logical_id), slots in sorted(local_slots.items()):
         routed = routed_layers[layer_idx]
         if getattr(routed, "w13_bias", None) is not None or getattr(routed, "w2_bias", None) is not None:
             raise NotImplementedError("[FT] scale_down weight reload does not support MoE expert bias yet.")
         reload_scheme = _resolve_scheme(routed)
         layout = []
         for attr in reload_scheme.pipelines:
-            tensor = _slot_tensor(routed, attr, slot)
+            tensor = _slot_tensor(routed, attr, slots[0])
             layout.append((attr, tensor.shape, tensor.dtype))
         groups.setdefault((reload_scheme, tuple(layout)), []).append((layer_idx, logical_id))
 
@@ -146,7 +146,7 @@ def _reload_chunk(
     scheme: _ReloadScheme,
     routed_layers: list,
     layer_experts: list[tuple[int, int]],
-    local_slots: dict[tuple[int, int], int],
+    local_slots: dict[tuple[int, int], list[int]],
     expert_weights: dict[tuple[int, int], dict[str, torch.Tensor]],
 ) -> int:
     """Apply one chunk of pairs sharing a scheme and per-slot layout.
@@ -165,7 +165,7 @@ def _reload_chunk(
     # Device phase: one H2D and one layout cast per attribute. Landing at the
     # slot's dtype covers every scheme (int8 weights, int64 bit scales, fp32).
     first_layer = routed_layers[layer_experts[0][0]]
-    first_slot = local_slots[layer_experts[0]]
+    first_slot = local_slots[layer_experts[0]][0]
     device_tensors: dict[str, torch.Tensor] = {}
     for attr in scheme.pipelines:
         ref = _slot_tensor(first_layer, attr, first_slot)
@@ -176,9 +176,10 @@ def _reload_chunk(
 
     # Scatter phase: non-blocking copies drained by one sync.
     for i, layer_expert in enumerate(layer_experts):
-        layer, slot = routed_layers[layer_expert[0]], local_slots[layer_expert]
-        for attr in device_tensors:
-            _slot_tensor(layer, attr, slot).copy_(device_tensors[attr][i], non_blocking=True)
+        layer = routed_layers[layer_expert[0]]
+        for slot in local_slots[layer_expert]:
+            for attr in device_tensors:
+                _slot_tensor(layer, attr, slot).copy_(device_tensors[attr][i], non_blocking=True)
     torch.npu.synchronize()
     return len(layer_experts)
 
@@ -288,7 +289,7 @@ def reload_experts_from_disk(
     routed_layers = [getattr(layer, "routed_experts", layer) for layer in moe_layers]
     ep_rank = get_ep_group().rank_in_group
 
-    local_slots: dict[tuple[int, int], int] = {}
+    local_slots: dict[tuple[int, int], list[int]] = {}
     for layer_idx, logical_id in reassignments:
         layer_state = getattr(moe_layers[layer_idx], "eplb_state", None)
         l2p = getattr(layer_state, "logical_to_physical_map", None)
@@ -300,8 +301,7 @@ def reload_experts_from_disk(
         start = ep_rank * num_local
         for physical_id in l2p[logical_id].tolist():
             if start <= physical_id < start + num_local:
-                local_slots[(layer_idx, logical_id)] = physical_id - start
-                break
+                local_slots.setdefault((layer_idx, logical_id), []).append(physical_id - start)
 
     if not local_slots:
         return 0

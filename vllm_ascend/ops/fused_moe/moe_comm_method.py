@@ -394,12 +394,13 @@ class FusedMC2CommImpl(MoECommMethod):
         dispatch_quant_out_dtype: torch.dtype | None = None,
         *,
         is_decode_only_node: bool,
+        standby_group=None,
     ):
         # FusedMC2CommImpl always builds a TokenDispatcherWithMC2 (see
         # setup_moe_comm_method), which is where global_bs / ep_world_size live.
         # Assert it so mypy resolves those attributes off the base dispatcher.
         assert isinstance(self.token_dispatcher, TokenDispatcherWithMC2)
-        mc2_group = get_mc2_group()
+        mc2_group = get_mc2_group() if standby_group is None else standby_group
         group = mc2_group.device_group
         ft_enabled = getattr(self.token_dispatcher, "_ft_enabled", False)
         elastic_enabled = getattr(self.token_dispatcher, "_elastic_ep_enabled", False)
@@ -483,7 +484,7 @@ class FusedMC2CommImpl(MoECommMethod):
                 dispatch_quant_mode=dispatch_quant_mode,
                 dispatch_quant_out_dtype=dispatch_quant_out_dtype,
             )
-        if ft_enabled:
+        if ft_enabled and standby_group is None:
             try:
                 get_ep_all2all_manager().bind_mega_moe_buffer(symm_buffer, rank_map)
                 if elastic_enabled:

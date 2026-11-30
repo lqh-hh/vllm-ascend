@@ -40,11 +40,13 @@ from vllm_ascend.ascend_config import (
     get_ascend_config,
     init_ascend_config,
     is_draft_config_context,
+    is_mega_moe_supported,
 )
 from vllm_ascend.device.hardware_profile import (
     AttentionBackendFamily,
     DeviceAdaptorFamily,
     HardwareCapability,
+    MoECommPolicy,
     QuantizationBackendFamily,
     get_current_hardware_profile,
 )
@@ -104,6 +106,21 @@ class NPUPlatform(Platform):
     _enum = PlatformEnum.OOT
     device_name: str = "npu"
     device_type: str = "npu"
+
+    @classmethod
+    def supports_elastic_ep_rank_replacement(cls, vllm_config: VllmConfig) -> bool:
+        parallel = vllm_config.parallel_config
+        return (
+            get_current_hardware_profile().moe_comm_policy is MoECommPolicy.FUSED_OR_CAPACITY
+            and get_ascend_config().enable_fused_mc2 == 1
+            and is_mega_moe_supported()
+            and parallel.enable_expert_parallel
+            and parallel.enable_eplb
+            and parallel.pipeline_parallel_size == parallel.prefill_context_parallel_size == 1
+            and vllm_config.lora_config is None
+            and vllm_config.speculative_config is None
+        )
+
     simple_compile_backend: str = "eager"  # Disable torch.compile()
     ray_device_key: str = "NPU"
     device_control_env_var: str = "ASCEND_RT_VISIBLE_DEVICES"
