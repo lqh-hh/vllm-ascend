@@ -20,12 +20,14 @@ from __future__ import annotations
 
 import math
 import os
+from datetime import timedelta
 from importlib import import_module, util
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import torch
 import vllm.envs as envs_vllm
+from torch.distributed.distributed_c10d import Backend, PrefixStore, ProcessGroup
 from vllm.logger import logger
 from vllm.platforms import Platform, PlatformEnum
 
@@ -1086,6 +1088,53 @@ class NPUPlatform(Platform):
             extras["draft_moe_comm_types"] = draft_moe_comm_types
         return extras
 
+    @classmethod
+    def stateless_init_device_torch_dist_pg(
+        cls,
+        backend: str,
+        prefix_store: PrefixStore,
+        group_rank: int,
+        group_size: int,
+        timeout: timedelta,
+    ) -> ProcessGroup:
+        """Create a stateless HCCL ProcessGroup"""
+        from torch_npu._C._distributed_c10d import ProcessGroupHCCL
+
+        pg = ProcessGroup(prefix_store, group_rank, group_size)
+
+        # Agree on one unique comm label for this group via the group store:
+        # identical on every rank and fresh per group creation, so repeated
+        # elastic scaling rounds never reuse a label.
+        if group_rank == 0:
+            hccl_comm_name = uuid4().hex
+            pg.get_group_store().set("hccl_comm_name", hccl_comm_name)
+        else:
+            hccl_comm_name = pg.get_group_store().get("hccl_comm_name").decode("utf-8")
+
+        backend_options = ProcessGroupHCCL.Options()
+
+        backend_options.group_id = hccl_comm_name
+        backend_options._timeout = timeout
+
+        # Create Backend object
+        backend = Backend("hccl")
+
+        # Set default backend for ProcessGroup
+        pg._set_default_backend(Backend.backend_type_map[backend])
+
+        device = torch.device("npu")
+        if hasattr(backend_options, "_device"):
+            backend_options._device = device
+
+        backend_class = ProcessGroupHCCL(prefix_store, group_rank, group_size, backend_options)
+
+        backend_class._set_sequence_number_for_group()
+        backend_type = ProcessGroup.BackendType.CUSTOM
+        pg._register_backend(device, backend_type, backend_class)
+        backend_class._set_hccl_comm_name(hccl_comm_name)
+
+        return pg
+
 
 def _configure_minimax_m3_a5_mixed_kv_cache(vllm_config: VllmConfig) -> None:
     """Keep MiniMax-M3 GQA KV cache in BF16 on the A5 FP8 path."""
@@ -1423,8 +1472,6 @@ def _validate_eplb_config(vllm_config: VllmConfig) -> None:
             "EPLB is incompatible with weight offload/prefetch on Ascend. "
             "Set cpu_offload_gb=0 and offload_group_size=0, or disable EPLB."
         )
-    if vllm_config.parallel_config.enable_elastic_ep:
-        raise ValueError("EPLB is not supported with elastic EP on Ascend.")
 
 
 def _fix_upstream_eplb_config(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
@@ -1438,6 +1485,8 @@ def _fix_upstream_eplb_config(vllm_config: VllmConfig, ascend_config: AscendConf
         return
     upstream_eplb_config = vllm_config.parallel_config.eplb_config
     if ascend_config.eplb_config.mode == "static":
+        if vllm_config.parallel_config.enable_elastic_ep:
+            raise ValueError("Static EPLB is not supported with elastic EP on Ascend.")
         upstream_eplb_config.__dict__.pop("_vllm_ascend_eplb_auto_selected", None)
         load_format = getattr(getattr(vllm_config, "load_config", None), "load_format", None)
         if load_format in ("sharded_state", "runai_streamer_sharded", "tensorizer", "ipc_cache", "bigtensorloader"):
@@ -1449,6 +1498,8 @@ def _fix_upstream_eplb_config(vllm_config: VllmConfig, ascend_config: AscendConf
             "For fixed placement, set additional_config.eplb_config.mode='static' "
             "and provide additional_config.eplb_config.expert_placement_path."
         )
+    if vllm_config.parallel_config.enable_elastic_ep and upstream_eplb_config.communicator in ("pynccl", "nixl"):
+        upstream_eplb_config.communicator = "torch_gloo"
     if upstream_eplb_config.communicator not in (None, "torch_gloo", "hixl"):
         raise ValueError(
             "Async EPLB on Ascend requires the torch_gloo or hixl communicator "
