@@ -3,11 +3,12 @@
 
 """Adapt Ascend Elastic EP preparation and fault recovery."""
 
+from copy import copy
 from functools import wraps
-from importlib.util import find_spec
 
 import torch
 from vllm.distributed.elastic_ep.elastic_state import ElasticEPScalingState
+from vllm.distributed.elastic_ep.external_elastic_ep import ExternalElasticEPScaleCoordinator
 from vllm.distributed.utils import cpu_all_reduce_
 from vllm.logger import init_logger
 from vllm.v1.engine.core import DPEngineCoreProc, EngineCore
@@ -26,41 +27,52 @@ _original_execute_dummy_batch = EngineCore.execute_dummy_batch
 _original_has_global_unfinished_reqs = DPEngineCoreProc._has_global_unfinished_reqs
 _original_eep_commit_pause_mode = DPAsyncMPClient._eep_commit_pause_mode
 _original_scaling_state_init = ElasticEPScalingState.__init__
+_original_external_prepare = ExternalElasticEPScaleCoordinator.prepare
 logger = init_logger(__name__)
 
 
-def _patch_frontend_scale_up_validation() -> None:
-    if find_spec("vllm.v1.fault_tolerance.frontend_sentinel") is None:
-        return
+class _AscendPrepareClient:
+    def __init__(self, client: DPAsyncMPClient) -> None:
+        object.__setattr__(self, "_client", client)
+        object.__setattr__(self, "vllm_config", copy(client.vllm_config))
+        self.vllm_config.parallel_config = copy(client.vllm_config.parallel_config)
+        # The upstream frontend uses this label as its refill capability check.
+        self.vllm_config.parallel_config.all2all_backend = "nixl_ep"
 
-    from vllm.v1.fault_tolerance.frontend_sentinel import FrontendSentinel
+    def __getattr__(self, name):
+        return getattr(self._client, name)
 
-    original_validate_scale_up = FrontendSentinel.validate_scale_up
+    def __setattr__(self, name, value):
+        setattr(self._client, name, value)
 
-    @wraps(original_validate_scale_up)
-    def _validate_scale_up(self: FrontendSentinel, new_data_parallel_size: int) -> None:
-        parallel = self.client.vllm_config.parallel_config
-        current_size = parallel.data_parallel_size
-        if not (
-            parallel.enable_elastic_ep
-            and parallel.enable_fault_tolerance
-            and parallel.data_parallel_external_lb
-            # Ascend uses flashinfer_all2allv to disable SP MoE with FlashComm1 off.
-            and parallel.all2all_backend in ("allgather_reducescatter", "flashinfer_all2allv")
-            and current_size < new_data_parallel_size
-            and current_size < self.baseline_dp_size
-        ):
-            original_validate_scale_up(self, new_data_parallel_size)
-            return
 
-        # Ascend uses MC2/MegaMoe under the default all-to-all setting.
-        if new_data_parallel_size < self.baseline_dp_size:
-            raise ValueError(
-                "Partial scale-up after fault recovery is not supported; "
-                f"restore at least {self.baseline_dp_size} DP ranks."
-            )
+class _AscendPrepareView:
+    """Keep the backend alias local to prepare and delegate coordinator state."""
 
-    FrontendSentinel.validate_scale_up = _validate_scale_up
+    def __init__(self, coordinator: ExternalElasticEPScaleCoordinator) -> None:
+        object.__setattr__(self, "_coordinator", coordinator)
+        object.__setattr__(self, "client", _AscendPrepareClient(coordinator.client))
+
+    def __getattr__(self, name):
+        return getattr(self._coordinator, name)
+
+    def __setattr__(self, name, value):
+        setattr(self._coordinator, name, value)
+
+
+@wraps(_original_external_prepare)
+async def _prepare_external_scale(self, new_data_parallel_size: int) -> None:
+    parallel = self.client.vllm_config.parallel_config
+    if (
+        parallel.enable_elastic_ep
+        and parallel.enable_fault_tolerance
+        and parallel.data_parallel_external_lb
+        and parallel.all2all_backend in ("allgather_reducescatter", "flashinfer_all2allv")
+        and 0 < len(self.client.live_dp_ranks) < parallel.data_parallel_size <= new_data_parallel_size
+    ):
+        await _original_external_prepare(_AscendPrepareView(self), new_data_parallel_size)
+    else:
+        await _original_external_prepare(self, new_data_parallel_size)
 
 
 @wraps(_original_scaling_state_init)
@@ -190,5 +202,5 @@ EngineCore.step_with_batch_queue = _step_with_batch_queue
 EngineCore.execute_dummy_batch = _execute_dummy_batch
 DPEngineCoreProc._has_global_unfinished_reqs = _has_global_unfinished_reqs
 DPAsyncMPClient._eep_commit_pause_mode = _eep_commit_pause_mode
-_patch_frontend_scale_up_validation()
+ExternalElasticEPScaleCoordinator.prepare = _prepare_external_scale
 install_dp_collective_tracking()
