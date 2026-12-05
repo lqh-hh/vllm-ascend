@@ -10,11 +10,13 @@ from unittest.mock import MagicMock, call, patch
 import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed.elastic_ep.external_elastic_ep import ExternalElasticEPScaleCoordinator
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.dp_utils import sync_cudagraph_and_dp_padding
 
+from vllm_ascend.distributed.elastic_ep import SUPPORTS_FAULT_SCALE_UP
 from vllm_ascend.distributed.elastic_ep.dp_collective import (
     WorkerDPCollectiveState,
     install_dp_collective_tracking,
@@ -25,23 +27,33 @@ from vllm_ascend.distributed.elastic_ep.dp_collective import (
 from vllm_ascend.distributed.elastic_ep.prepare_drain import AscendPrepareDrain
 
 
-def test_ascend_fault_restore_requires_full_refill():
-    frontend = pytest.importorskip("vllm.v1.fault_tolerance.frontend_sentinel")
+@pytest.mark.asyncio
+@pytest.mark.skipif(not SUPPORTS_FAULT_SCALE_UP, reason="Requires the vLLM fault scale-up protocol")
+async def test_ascend_fault_restore_requires_full_refill(monkeypatch):
     from vllm_ascend.patch.platform import patch_elastic_ep  # noqa: F401
 
     parallel = SimpleNamespace(
         all2all_backend="flashinfer_all2allv",
         data_parallel_external_lb=True,
         data_parallel_size=4,
+        data_parallel_rank=1,
+        elastic_ep_max_dp_size=4,
         enable_elastic_ep=True,
         enable_fault_tolerance=True,
     )
-    sentinel = frontend.FrontendSentinel(SimpleNamespace(vllm_config=SimpleNamespace(parallel_config=parallel)))
-    parallel.data_parallel_size = 2
+    client = SimpleNamespace(live_dp_ranks=[1, 3], vllm_config=SimpleNamespace(parallel_config=parallel))
+    coordinator = ExternalElasticEPScaleCoordinator(client)
 
-    sentinel.validate_scale_up(4)
-    with pytest.raises(ValueError, match="restore at least 4 DP ranks"):
-        sentinel.validate_scale_up(3)
+    def check_capacity(old_size, target_size):
+        assert parallel.all2all_backend == "flashinfer_all2allv"
+        assert (old_size, target_size) == (4, 4)
+        raise RuntimeError("Reached expert capacity check")
+
+    monkeypatch.setattr(coordinator, "_calculate_num_redundant_experts", check_capacity)
+    with pytest.raises(RuntimeError, match="Reached expert capacity check"):
+        await coordinator.prepare(4)
+    with pytest.raises(ValueError, match="Restore at least 4 DP ranks"):
+        await coordinator.prepare(3)
 
 
 @pytest.mark.parametrize("phase", ["restore", "fallback", "missing", "scale-down", "unprepared", "internal"])
@@ -168,7 +180,7 @@ def test_local_capture_skips_dp_sync_but_preserves_required_tp_barrier(rank, tp_
         skip_dp_coordination(),
         patch(
             "vllm.v1.worker.gpu.dp_utils.get_dp_group",
-            return_value=SimpleNamespace(cpu_group=object()),
+            return_value=SimpleNamespace(cpu_group=object(), dead_dp_ranks=set()),
         ),
         patch(
             "vllm.v1.worker.gpu.dp_utils.get_tp_group",

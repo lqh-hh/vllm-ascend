@@ -30,11 +30,12 @@
 # --------------------------------
 # * platform/patch_elastic_ep.py:
 #   Target: ElasticEPScalingState.__init__, DPAsyncMPClient._eep_commit_pause_mode,
-#           FrontendSentinel.validate_scale_up.
+#           ExternalElasticEPScaleCoordinator.prepare.
 #   Why: MegaMoe restore needs a common Worker boundary and preserves serving graphs.
 #        The vLLM frontend currently requires NIXL EP to refill faulted ranks.
 #   How: Attach the Ascend prepare controller, select keep for local capture,
-#        and allow full refills for the default Ascend communication backend.
+#        and allow full refills through a frontend-only config view while
+#        retaining the actual Ascend backend for Workers.
 #   Related PR: No upstream hooks for prepare, commit pause, or refill validation.
 #   Future plan: Use upstream hooks when available and remove the refill override
 #                once the frontend validates backend capabilities.
