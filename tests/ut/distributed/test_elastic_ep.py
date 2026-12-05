@@ -6,6 +6,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+from vllm.config.utils import hash_config_cached
 from vllm.v1.engine import ReconfigureRankType
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
@@ -55,7 +56,6 @@ def test_reconfiguration_uses_live_runner_dp_properties():
         new_data_parallel_master_port=29500,
         new_data_parallel_master_port_list=[],
         coord_store_port=1234,
-        data_parallel_master_rank=1,
         existing_dp_ranks=[1, 2, 3],
     )
     executor._update_parallel_config_from_request()
@@ -69,9 +69,10 @@ def _capture_mapping_executor(monkeypatch, width, dead_ranks):
         physical_to_logical_map=mapping,
         logical_replica_count=torch.ones(1, 2),
     )
+    model_config = SimpleNamespace(compile_factors=lambda: {"identity": "model"})
     worker.model_runner = SimpleNamespace(
-        model_config=SimpleNamespace(compute_hash=lambda: "model"),
-        eplb_state=SimpleNamespace(model_states={"model": model_state}),
+        model_config=model_config,
+        eplb_state=SimpleNamespace(model_states={hash_config_cached(model_config): model_state}),
     )
     worker.device = torch.device("cpu")
     executor._mega_moe_precommit_capture = True
@@ -80,6 +81,7 @@ def _capture_mapping_executor(monkeypatch, width, dead_ranks):
         new_data_parallel_size=4,
         existing_dp_ranks=[rank for rank in range(4) if rank not in dead_ranks],
     )
+    executor._mapping_source_rank = executor.reconfig_request.existing_dp_ranks[0]
     module = "vllm_ascend.distributed.elastic_ep.elastic_execute"
     monkeypatch.setattr(f"{module}.get_dp_group", lambda: SimpleNamespace(world_size=4, dead_dp_ranks=dead_ranks))
     monkeypatch.setattr(f"{module}.get_standby_dp_group", lambda: object())
@@ -128,10 +130,9 @@ def test_mega_restore_preserves_full_capacity_eplb_storage(monkeypatch):
     )
     model = MagicMock()
     model.modules.return_value = [SimpleNamespace(moe_config=SimpleNamespace(num_local_experts=2, num_experts=8))]
-    eplb = MagicMock(model_states={"model": state})
-    worker.model_runner = SimpleNamespace(
-        get_model=lambda: model, eplb_state=eplb, model_config=SimpleNamespace(compute_hash=lambda: "model")
-    )
+    model_config = SimpleNamespace(compile_factors=lambda: {"identity": "model"})
+    eplb = MagicMock(model_states={hash_config_cached(model_config): state})
+    worker.model_runner = SimpleNamespace(get_model=lambda: model, eplb_state=eplb, model_config=model_config)
     worker.vllm_config.parallel_config.eplb_config = SimpleNamespace(num_redundant_experts=0)
     executor._capture_bootstrap_mapping = mapping.clone()
     executor._prepared_eplb_communicator = object()
@@ -263,30 +264,27 @@ def test_mega_middle_restore_exchanges_capture_decision(monkeypatch, quant_type,
     assert executor._publish_capture_decision(request, old_dp_size=3) is enabled
     assert executor._mega_moe_precommit_capture is enabled
     new_executor, _ = _executor_and_worker()
-    monkeypatch.setattr(new_executor, "_capture_store", lambda request: store)
-    assert new_executor._read_capture_decision(request) is enabled
+    assert new_executor._read_capture_decision(store, request.operation_id) is enabled
     assert new_executor._mega_moe_precommit_capture is enabled
     assert new_executor._capture_old_dp_size == 3
 
 
 @pytest.mark.parametrize("last_rank", [0, 1], ids=["late-survivor", "late-joiner"])
 @pytest.mark.parametrize("tp_size", [1, 2])
-def test_mapping_rendezvous_waits_for_all_ranks_in_current_operation(monkeypatch, last_rank, tp_size):
+def test_mapping_rendezvous_waits_for_all_ranks_in_current_operation(last_rank, tp_size):
     last_rank = last_rank * tp_size + tp_size - 1
     store = torch.distributed.HashStore()
     store.set_timeout(timedelta(seconds=5))
     key = AscendElasticEPScalingExecutor._capture_key
     for rank in range(4 * tp_size):
         store.set(key("previous", f"mapping/ready/{rank}"), b"1")
-    request = SimpleNamespace(operation_id="current", new_data_parallel_size=4)
-    monkeypatch.setattr(AscendElasticEPScalingExecutor, "_capture_store", staticmethod(lambda _: store))
 
     def arrive(rank):
         executor, worker = _executor_and_worker()
         worker.rank = rank % tp_size
         worker.vllm_config.parallel_config.world_size = tp_size
         worker.vllm_config.parallel_config.data_parallel_rank = rank // tp_size
-        executor._synchronize_capture_mapping_setup(request)
+        executor._synchronize_capture_mapping_setup(store, "current", 4)
 
     early_ranks = [rank for rank in range(4 * tp_size) if rank != last_rank]
     with ThreadPoolExecutor(max_workers=len(early_ranks)) as pool:

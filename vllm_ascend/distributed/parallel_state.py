@@ -417,7 +417,6 @@ def destroy_ascend_model_parallel():
         _P_TP.destroy()
     _P_TP = None
 
-
     _ASCEND_MODEL_PARALLEL_INITIALIZED = False
 
 

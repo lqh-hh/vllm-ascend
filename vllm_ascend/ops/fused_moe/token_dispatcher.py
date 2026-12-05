@@ -33,9 +33,7 @@ from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import get_mc2_tokens_capacity
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.distributed.parallel_state import (
-    get_mc2_group,
-)
+from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.lora.fused_moe import (
     all2all_lora_indices,
     has_lora,
@@ -156,9 +154,8 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
         # excluded purely via elastic_info.
         self.fault_tolerance_enabled = vllm_config.parallel_config.enable_fault_tolerance
 
-        self._ft_enabled = vllm_config.parallel_config.enable_fault_tolerance
         self._elastic_ep_enabled = vllm_config.parallel_config.enable_elastic_ep
-        if self._ft_enabled and self.mc2_comm_alg == "hierarchy":
+        if self.fault_tolerance_enabled and self._elastic_ep_enabled and self.mc2_comm_alg == "hierarchy":
             raise RuntimeError("MC2 fault tolerance (elastic_info) is mutually exclusive with comm_alg='hierarchy'.")
 
     def refresh_hccl_group(self) -> None:

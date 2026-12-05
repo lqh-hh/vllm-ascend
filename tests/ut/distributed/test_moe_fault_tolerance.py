@@ -19,8 +19,8 @@ from vllm_ascend.worker.sentinel.npu_worker_sentinel import WorkerSentinel
 
 
 class FakeSymmBuffer:
-    def __init__(self):
-        self.ep_world_size = 4
+    def __init__(self, world_size=4):
+        self.ep_world_size = world_size
         self.mask_buffer: torch.Tensor
         self.ccl = torch.ones(32, dtype=torch.uint8)
 
@@ -65,11 +65,11 @@ def test_mega_moe_cleanup_and_mask_replay_preserve_captured_storage():
     manager.bind_mega_moe_buffer(first_buffer)
     manager.update_mask(1)
     second_buffer = FakeSymmBuffer()
-    manager.bind_mega_moe_buffer(second_buffer)
+    manager.bind_mega_moe_buffer(second_buffer, [0, 2, 3, 1])
     buffers = first_buffer, second_buffer
     addresses = [buffer.mask_buffer.data_ptr() for buffer in buffers]
-    for buffer in buffers:
-        assert buffer.mask_buffer.tolist() == [0, 1, 0, 0]
+    assert first_buffer.mask_buffer.tolist() == [0, 1, 0, 0]
+    assert second_buffer.mask_buffer.tolist() == [0, 0, 1, 0]
 
     manager.clean_buffers()
     assert not manager.query_active_mask().any()
@@ -81,9 +81,9 @@ def test_mega_moe_cleanup_and_mask_replay_preserve_captured_storage():
     manager.update_mask(3)
     manager.update_mask(1, False)
     assert manager.query_active_mask().tolist() == [0, 0, 0, 1]
-    for buffer, address in zip(buffers, addresses):
-        assert buffer.mask_buffer.tolist() == [0, 0, 0, 1]
-        assert buffer.mask_buffer.data_ptr() == address
+    assert first_buffer.mask_buffer.tolist() == [0, 0, 0, 1]
+    assert second_buffer.mask_buffer.tolist() == [0, 1, 0, 0]
+    assert [buffer.mask_buffer.data_ptr() for buffer in buffers] == addresses
     assert not manager.get_elastic_info().any()
 
 

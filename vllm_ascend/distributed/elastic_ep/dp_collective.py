@@ -19,7 +19,6 @@ def needs_worker_progress(config) -> bool:
     return bool(
         parallel.enable_elastic_ep
         and parallel.enable_fault_tolerance
-        and config.use_v2_model_runner
         and parallel.pipeline_parallel_size == parallel.prefill_context_parallel_size == 1
     )
 

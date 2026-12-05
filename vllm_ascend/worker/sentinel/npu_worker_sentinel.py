@@ -163,7 +163,7 @@ class WorkerSentinel(GPUWorkerSentinel):
         dummy-batch runnability check on top.
         """
         self._validate_scale_down_preconditions()
-        num_redundant_experts = super().scale_down(ft_request)
+        super().scale_down(ft_request)
 
         # Verify the redistributed model is runnable before reporting healthy.
         parallel_config = self.worker.parallel_config
@@ -181,8 +181,6 @@ class WorkerSentinel(GPUWorkerSentinel):
         self.worker.execute_dummy_batch()
         self.activate_cpu_group_timeouts(ft_request)
         torch.npu.synchronize()
-        logger.info("[FT] Ascend scale_down validation complete; worker is ready for the engine recovery vote.")
-        return num_redundant_experts
 
     def _validate_scale_down_preconditions(self) -> None:
         """Validate scale-down support before the worker starts recovery."""
@@ -267,7 +265,7 @@ class WorkerSentinel(GPUWorkerSentinel):
             raise ValueError(message)
         logger.warning("[FT] scale_down will be rejected at recovery time: %s", message)
 
-    def _redistribute_experts(self, dead_ep_ranks: set[int]) -> int:
+    def _redistribute_experts(self, dead_ep_ranks: set[int]) -> None:
         """Redistribute the dead ranks' experts onto the surviving ranks' per-expert tensors.
 
         Runs the upstream redistribution steps, then reloads the dead-rank
@@ -298,10 +296,6 @@ class WorkerSentinel(GPUWorkerSentinel):
 
         for model, model_state, model_config, load_config in models:
             self._redistribute_model(model, model_state, model_config, load_config, dead_ep_ranks)
-        main_state = eplb_model_state
-        return (
-            int((main_state.physical_to_logical_map[0] >= 0).sum().item()) - main_state.logical_replica_count.shape[1]
-        )
 
     def _redistribute_model(
         self,

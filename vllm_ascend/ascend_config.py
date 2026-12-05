@@ -949,7 +949,7 @@ class AscendConfig:
         if self.enable_fused_mc2 == 1 and self._megamoe_supported and not self._is_megamoe_supported_by_config(vc):
             self.enable_fused_mc2 = 0
             logger.warning_once(
-                "Forcing MegaMoe for an unsupported model config; compatibility fallback is disabled for debugging."
+                "MegaMoe is not supported for this model config; additional_config.enable_fused_mc2 will be set to 0."
             )
 
         # mlapo_keep_prefill_weights preconditions: the prefill weights are only

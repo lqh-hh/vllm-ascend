@@ -58,8 +58,7 @@ from vllm.distributed.kv_transfer import (
     has_kv_transfer_group,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorHandshakeMetadata
-from vllm.distributed.parallel_state import get_pp_group, get_tp_group, get_world_group
-from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
+from vllm.distributed.parallel_state import get_pp_group, get_tp_group
 from vllm.logger import logger
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
@@ -263,10 +262,10 @@ class NPUWorker(GPUWorker):
             )
         vllm_config.parallel_config.enable_fault_tolerance = ft_enabled
 
-        from vllm_ascend.distributed.elastic_ep.elastic_execute import AscendElasticEPScalingExecutor
-
-        self.elastic_ep_executor: AscendElasticEPScalingExecutor | None = None
+        self.elastic_ep_executor = None
         if self.parallel_config.enable_elastic_ep:
+            from vllm_ascend.distributed.elastic_ep.elastic_execute import AscendElasticEPScalingExecutor
+
             self.elastic_ep_executor = AscendElasticEPScalingExecutor(self)
 
         if self.cache_config.cache_dtype == "auto":
@@ -1576,9 +1575,8 @@ class NPUWorker(GPUWorker):
         return
 
     def elastic_ep_execute(self, execute_method: str, *args, **kwargs):
-        assert self.elastic_ep_executor is not None, (
-            "elastic_ep_execute requires elastic EP to be enabled (--enable-elastic-ep)"
-        )
+        if self.elastic_ep_executor is None:
+            raise RuntimeError("Elastic EP is disabled on this worker.")
         return self.elastic_ep_executor.execute(execute_method, *args, **kwargs)
 
 

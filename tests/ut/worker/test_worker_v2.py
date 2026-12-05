@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, call, patch
 import pytest
 import torch
 from vllm.config import AttentionConfig, CUDAGraphMode, KVTransferConfig
+from vllm.config.utils import hash_config_cached
 from vllm.sequence import IntermediateTensors
 from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
@@ -130,8 +131,6 @@ class TestNPUWorkerV2(TestBase):
         with patch.object(NPUWorker, "__init__", lambda self, **kwargs: None):
             worker = NPUWorker()
         worker._static_kernel_runtime_initialized = False
-        worker.use_v2_model_runner = True
-        worker.worker_sentinel = None
         worker.model_runner = MagicMock()
         worker.vllm_config = MagicMock()
         worker.vllm_config.model_config.enable_sleep_mode = False
@@ -244,6 +243,8 @@ class TestNPUWorkerV2(TestBase):
         mock_kv_shutdown.assert_called_once_with()
         mock_ec_shutdown.assert_called_once_with()
 
+    @patch("vllm_ascend.worker.worker.shared_expert_tp_enable", new=lambda: False)
+    @patch("vllm_ascend.worker.sentinel.npu_worker_sentinel.get_mc2_tokens_capacity", new=lambda: None)
     @patch("vllm_ascend.worker.worker.set_current_vllm_config")
     @patch("vllm_ascend.worker.sentinel.npu_worker_sentinel.get_ep_group")
     @patch("vllm_ascend.worker.sentinel.npu_worker_sentinel.get_ep_all2all_manager")
@@ -259,15 +260,15 @@ class TestNPUWorkerV2(TestBase):
             with self.subTest(load_dummy_weights=load_dummy_weights):
                 mock_get_manager.reset_mock()
                 worker = NPUWorker.__new__(NPUWorker)
-                worker.use_v2_model_runner = True
+                worker.parallel_config = SimpleNamespace(prefill_context_parallel_size=1)
                 worker.vllm_config = SimpleNamespace(
                     model_config=SimpleNamespace(enable_sleep_mode=False),
                     weight_transfer_config=None,
                 )
                 model_state = SimpleNamespace(physical_to_logical_map=SimpleNamespace(shape=(1, 256)))
-                model_states = {} if load_dummy_weights else {"model": model_state}
-                model_config = MagicMock()
-                model_config.compute_hash.return_value = "model"
+                model_config = SimpleNamespace(compile_factors=lambda: {"identity": "model"})
+                model_key = hash_config_cached(model_config)
+                model_states = {} if load_dummy_weights else {model_key: model_state}
 
                 worker.model_runner = SimpleNamespace(
                     load_model=MagicMock(),
@@ -281,7 +282,7 @@ class TestNPUWorkerV2(TestBase):
 
                 if load_dummy_weights:
                     mock_get_manager.assert_not_called()
-                    model_states["model"] = model_state
+                    model_states[model_key] = model_state
                     worker.worker_sentinel.init_num_local_experts()
                 mock_get_manager.return_value.set_num_local_physical_experts.assert_called_once_with(64)
 

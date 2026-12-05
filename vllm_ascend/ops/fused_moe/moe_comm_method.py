@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import cast
 
@@ -29,6 +30,7 @@ from vllm_ascend.ascend_config import get_ascend_config, is_mega_moe_supported
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.distributed.elastic_ep import SUPPORTS_FAULT_SCALE_UP
 from vllm_ascend.distributed.elastic_ep.mega_moe_capture import MegaMoeCaptureState, ep_to_mc2_ranks
 from vllm_ascend.distributed.parallel_state import get_mc2_group, register_stateless_group_rank
 from vllm_ascend.ops.fused_moe import moe_utils
@@ -410,14 +412,20 @@ class FusedMC2CommImpl(MoECommMethod):
         params = self.mega_moe_buffer_params(dispatch_quant_mode, dispatch_quant_out_dtype)
         mc2_group = get_mc2_group()
         rank_mask_enabled = self.token_dispatcher.fault_tolerance_enabled and not is_950()
-        elastic_enabled = self.token_dispatcher._elastic_ep_enabled
+        elastic_enabled = getattr(self.token_dispatcher, "_elastic_ep_enabled", False)
+        capture_enabled = elastic_enabled and SUPPORTS_FAULT_SCALE_UP
         rank_map = None
         if rank_mask_enabled:
             ep_ranks = get_ep_group().ranks
-            if mc2_group.ranks != ep_ranks and not elastic_enabled:
+            if mc2_group.ranks != ep_ranks and not capture_enabled:
                 raise ValueError("[FT] MegaMoe requires the EP and MC2 groups to have identical rank order.")
             rank_map = ep_to_mc2_ranks(ep_ranks, mc2_group.ranks)
-        with register_stateless_group_rank(mc2_group.device_group, mc2_group.rank_in_group, mc2_group.world_size):
+        group_registration = (
+            register_stateless_group_rank(mc2_group.device_group, mc2_group.rank_in_group, mc2_group.world_size)
+            if elastic_enabled
+            else nullcontext()
+        )
+        with group_registration:
             buffer = self.get_symm_buffer_for_mega_moe(
                 mc2_group.device_group,
                 params.pop("num_experts"),
@@ -428,8 +436,10 @@ class FusedMC2CommImpl(MoECommMethod):
         if rank_map is not None:
             try:
                 get_ep_all2all_manager().bind_mega_moe_buffer(buffer, rank_map)
-                if elastic_enabled:
-                    self.mega_moe_capture_state = MegaMoeCaptureState(buffer, self.moe_config.num_local_experts, rank_map)
+                if capture_enabled:
+                    self.mega_moe_capture_state = MegaMoeCaptureState(
+                        buffer, self.moe_config.num_local_experts, rank_map
+                    )
             except Exception:
                 try:
                     buffer.destroy()
@@ -538,13 +548,6 @@ class FusedMC2CommImpl(MoECommMethod):
         # branch); assert the subtype so mypy resolves it off the base class.
         assert isinstance(self.token_dispatcher, TokenDispatcherWithMC2)
         num_tokens = fused_experts_input.hidden_states.shape[0]
-        if getattr(self.token_dispatcher, "_ft_enabled", False) and fused_experts_input.quant.quant_type not in (
-            QuantType.NONE,
-            QuantType.W8A8,
-        ):
-            raise ValueError(
-                "MegaMoe fault-tolerance expert reload supports only unquantized and W8A8 dynamic weights."
-            )
         num_max_tokens = self.token_dispatcher.max_num_tokens_per_rank
         if num_tokens > num_max_tokens:
             raise ValueError(
@@ -671,8 +674,8 @@ class FusedMC2CommImpl(MoECommMethod):
             if routed_scaling_factor is not None and routed_scaling_factor != 1.0:
                 topk_weights = topk_weights * routed_scaling_factor
         topk_ids = fused_experts_input.topk_ids.to(torch.int32)
-        if self.mega_moe_capture_state is not None:
-            topk_ids = self.mega_moe_capture_state.route(topk_ids)
+        if (capture_state := getattr(self, "mega_moe_capture_state", None)) is not None:
+            topk_ids = capture_state.route(topk_ids)
         out, expert_tokens = self.mega_moe(
             fused_experts_input.hidden_states,
             topk_ids,

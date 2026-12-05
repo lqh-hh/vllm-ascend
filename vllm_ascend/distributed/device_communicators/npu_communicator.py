@@ -15,6 +15,8 @@
 # This file is a part of the vllm-ascend project.
 #
 
+from typing import Any
+
 import torch
 import torch.distributed as dist
 from vllm.distributed.device_communicators.base_device_communicator import DeviceCommunicatorBase
@@ -45,7 +47,7 @@ class _NpuAll2AllManager:
         self._device = device
         self._dead: set[int] = set()
         self._num_local_experts: int = 0
-        self._mega_moe_buffers: list[tuple[object, tuple[int, ...]]] = []
+        self._mega_moe_buffers: list[tuple[Any, tuple[int, ...]]] = []
 
         # elastic_info layout: [is_scaling_down, dense ep world size,
         #  shared_expert_rank_num, num_physical_experts] + table1(orig->dense)
@@ -75,10 +77,6 @@ class _NpuAll2AllManager:
     @property
     def has_mega_moe_buffer(self) -> bool:
         return bool(self._mega_moe_buffers)
-
-    @property
-    def uses_mega_moe(self) -> bool:
-        return self.has_mega_moe_buffer
 
     @torch.inference_mode()
     def bind_mega_moe_buffer(self, buffer, ep_to_mc2: list[int] | None = None) -> None:
@@ -230,7 +228,7 @@ class NPUCommunicator(DeviceCommunicatorBase):
         self.fi_pcie_ipc_ar_comm = None
         # Only the EP group's instance is ever looked up (via the upstream
         # get_ep_all2all_manager()); the rest stay dormant.
-        self.all2all_manager = _NpuAll2AllManager(dist.get_world_size(cpu_group), device)
+        self.all2all_manager = _NpuAll2AllManager(self.world_size, device)
         # Select the configured backend; defaults are MXFP8 on A5, INT8 on A2.
         # Both wrappers use payload/shape gates and the existing process group.
         quantized_cfg = get_ascend_config().quantized_all_reduce_config
