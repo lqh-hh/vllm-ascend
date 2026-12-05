@@ -78,6 +78,7 @@ from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, tar
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
+from vllm_ascend.distributed.elastic_ep import SUPPORTS_FAULT_SCALE_UP
 from vllm_ascend.distributed.elastic_ep.dp_collective import (
     WorkerDPCollectiveState,
     needs_worker_progress,
@@ -210,7 +211,9 @@ class NPUModelRunner(GPUModelRunner):
         # #56492: inherited dummy runs inspect this even on non-VMM platforms.
         self.extensible_kv_cache = None
         parallel_config = vllm_config.parallel_config
-        self._elastic_ep_dp_state = WorkerDPCollectiveState() if needs_worker_progress(vllm_config) else None
+        self._elastic_ep_dp_state = (
+            WorkerDPCollectiveState() if SUPPORTS_FAULT_SCALE_UP and needs_worker_progress(vllm_config) else None
+        )
 
         spec_pp_support = resolve_spec_pp_support(vllm_config)
         with torch_cuda_wrapper():
