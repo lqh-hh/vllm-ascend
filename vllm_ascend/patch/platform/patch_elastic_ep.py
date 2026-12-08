@@ -95,7 +95,12 @@ def _get_prepare_controller(engine):
 def _eep_commit_pause_mode(self):
     coordinator = self.external_eep_coordinator
     prepared = coordinator.prepared_scale if coordinator is not None else None
-    if prepared is not None and prepared.scale_up:
+    scale_up = (
+        prepared is not None
+        and prepared.bootstrap.existing_dp_ranks is not None
+        and prepared.bootstrap.new_data_parallel_size > len(prepared.bootstrap.existing_dp_ranks)
+    )
+    if scale_up:
         # Load the Worker implementation only when an external operation is prepared.
         from vllm_ascend.distributed.elastic_ep.elastic_execute import AscendElasticEPScalingExecutor
 
