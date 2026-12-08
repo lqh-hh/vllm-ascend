@@ -57,7 +57,11 @@ async def test_ascend_fault_restore_requires_full_refill(monkeypatch):
 
 
 @pytest.mark.parametrize("phase", ["restore", "fallback", "missing", "scale-down", "unprepared", "internal"])
+@pytest.mark.skipif(not SUPPORTS_FAULT_SCALE_UP, reason="Requires the vLLM fault scale-up protocol")
 def test_commit_keeps_requests_only_for_prepared_mega_restore(monkeypatch, phase):
+    from vllm.distributed.elastic_ep.external_elastic_ep import _PreparedExternalElasticEPScale
+    from vllm.v1.engine import ReconfigureDistributedRequest, ReconfigureRankType
+
     from vllm_ascend.distributed.elastic_ep.elastic_execute import AscendElasticEPScalingExecutor
     from vllm_ascend.patch.platform import patch_elastic_ep
 
@@ -66,10 +70,26 @@ def test_commit_keeps_requests_only_for_prepared_mega_restore(monkeypatch, phase
     store.set(key("previous", "enabled"), b"1")
     if phase != "missing":
         store.set(key("current", "enabled"), b"0" if phase == "fallback" else b"1")
-    prepared = SimpleNamespace(
-        scale_up=phase != "scale-down",
-        bootstrap=SimpleNamespace(operation_id="current"),
+    scale_down = phase == "scale-down"
+    bootstrap = ReconfigureDistributedRequest(
+        new_data_parallel_size=3 if scale_down else 4,
+        new_data_parallel_rank=ReconfigureRankType.KEEP_CURRENT_RANK,
+        new_data_parallel_rank_local=ReconfigureRankType.KEEP_CURRENT_RANK,
+        new_data_parallel_master_ip="127.0.0.1",
+        new_data_parallel_master_port=29500,
+        new_data_parallel_master_port_list=[],
+        coord_store_port=29501,
+        operation_id="current",
+        existing_dp_ranks=[0, 1, 2, 3] if scale_down else [1, 2, 3],
+    )
+    prepared = _PreparedExternalElasticEPScale(
+        control_store=store,
         reconfig_store=store,
+        epoch="current",
+        bootstrap=bootstrap,
+        dp_rank=1,
+        num_redundant_experts=128,
+        handshake_server=None,
     )
     coordinator = SimpleNamespace(prepared_scale=None if phase == "unprepared" else prepared)
     client = SimpleNamespace(external_eep_coordinator=None if phase == "internal" else coordinator)
