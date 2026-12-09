@@ -1445,8 +1445,9 @@ def _validate_eplb_config(vllm_config: VllmConfig) -> None:
     elif mode == "static" and vllm_config.parallel_config.enable_eplb:
         raise ValueError("Static EPLB requires additional_config.eplb_config.expert_placement_path.")
     if vllm_config.parallel_config.enable_eplb:
-        upstream_eplb_config = vllm_config.parallel_config.eplb_config
         if mode == "static":
+            if vllm_config.parallel_config.enable_elastic_ep:
+                raise ValueError("Static EPLB is not supported with elastic EP on Ascend.")
             vllm_config.parallel_config.eplb_config.__dict__.pop("_vllm_ascend_eplb_auto_selected", None)
             load_format = getattr(getattr(vllm_config, "load_config", None), "load_format", None)
             if load_format in ("sharded_state", "runai_streamer_sharded", "tensorizer", "ipc_cache", "bigtensorloader"):
@@ -1471,7 +1472,7 @@ def _validate_eplb_config(vllm_config: VllmConfig) -> None:
                     "action: forcing asynchronous EPLB."
                 )
                 upstream_eplb_config.use_async = True
-            if vllm_config.parallel_config.enable_elastic_ep:
+            if vllm_config.parallel_config.enable_elastic_ep and vllm_config.parallel_config.enable_fault_tolerance:
                 from vllm_ascend.patch.platform.patch_eplb import _clear_auto_selected
 
                 upstream_eplb_config.communicator = "torch_gloo"

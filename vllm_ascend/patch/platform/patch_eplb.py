@@ -15,7 +15,7 @@ import numpy as np
 import torch
 import vllm.distributed.nixl_utils as _nixl_utils
 from pydantic.dataclasses import rebuild_dataclass
-from vllm.config import get_current_vllm_config
+from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.config import parallel as _parallel_config
 from vllm.distributed import get_eplb_group
 from vllm.distributed.eplb import async_worker as _async_worker
@@ -94,7 +94,7 @@ class _DeferredConsumedEvent:
         self._consumed_event.record(self._stream)
 
 
-class _AscendEplbPlatformProxy:
+class _CudaAlikeEplbPlatformProxy:
     """Delegate platform operations while exposing EPLB validation capability."""
 
     def __init__(self, platform) -> None:
@@ -293,8 +293,8 @@ def select_provisional_eplb_communicator(eplb_config) -> None:
 
 def _patch_parallel_config() -> None:
     platform = _parallel_config.current_platform
-    if not isinstance(platform, _AscendEplbPlatformProxy):
-        _parallel_config.current_platform = _AscendEplbPlatformProxy(platform)
+    if not isinstance(platform, _CudaAlikeEplbPlatformProxy):
+        _parallel_config.current_platform = _CudaAlikeEplbPlatformProxy(platform)
 
     original_post_init = _parallel_config.ParallelConfig.__post_init__
     if getattr(original_post_init, _PATCH_MARKER, False):
@@ -395,7 +395,7 @@ def _wrap_communicator_factory(original_factory):
             # session creation to the first transfer; every other deployment has
             # final weights at construction and validates eagerly. Fall back to
             # the lazy default when the current config is unavailable.
-            vllm_config = get_current_vllm_config()
+            vllm_config = get_current_vllm_config_or_none()
             defer_init = vllm_config is None or vllm_config.parallel_config.enable_elastic_ep
             return AscendHixlEplbCommunicator(
                 cpu_group=bound.arguments["group_coordinator"].cpu_group,

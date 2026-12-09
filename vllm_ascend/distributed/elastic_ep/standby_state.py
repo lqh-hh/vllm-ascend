@@ -29,7 +29,7 @@ def create_ascend_standby_groups(
     assert new_world_size_across_dp == torch.distributed.get_world_size() * new_dp_size
     world_group = get_world_group()
     assert isinstance(world_group, StatelessGroupCoordinator)
-    backend = world_group.backend
+    backend = backend or world_group.backend
 
     coord_store = get_cached_tcp_store_client(master_ip, coord_store_port)
 

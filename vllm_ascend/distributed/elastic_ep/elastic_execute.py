@@ -21,6 +21,7 @@ from vllm.distributed.elastic_ep.external_elastic_ep import ExternalElasticEPSca
 from vllm.distributed.elastic_ep.standby_state import (
     get_standby_dp_group,
     get_standby_ep_group,
+    get_standby_eplb_group,
     get_standby_world_group,
     pop_standby_groups,
 )
@@ -50,6 +51,7 @@ from vllm_ascend.distributed.elastic_ep.standby_state import (
     get_standby_mc2_group,
     pop_ascend_standby_groups,
 )
+from vllm_ascend.distributed.eplb.eplb_communicator import AscendHixlEplbCommunicator
 from vllm_ascend.distributed.eplb.eplb_state import refresh_model_routing_tables
 from vllm_ascend.distributed.parallel_state import (
     _replace_ascend_active_groups,
@@ -477,11 +479,15 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
             coord_store_port=reconfig_request.coord_store_port,
         )
 
-    def _prepare_eplb_communicator(self, eplb_group) -> None:
-        # Current upstream has no _create_backend_standby_groups hook.
-        for group in (get_standby_world_group(), get_standby_dp_group(), get_standby_ep_group(), eplb_group):
+    def _prepare_standby_groups(self, reconfig_request: ReconfigureDistributedRequest, use_all2all: bool) -> None:
+        super()._prepare_standby_groups(reconfig_request, use_all2all)
+        for group in (
+            get_standby_world_group(),
+            get_standby_dp_group(),
+            get_standby_ep_group(),
+            get_standby_eplb_group(),
+        ):
             register_stateless_coordinator_pgs(group)
-        super()._prepare_eplb_communicator(eplb_group)
 
     def _destroy_retired_groups(self, groups) -> None:
         try:
@@ -593,7 +599,19 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
         torch.npu.synchronize()
         torch.npu.empty_cache()
 
+    def _close_hixl_communicator(self) -> None:
+        """Release HIXL registrations before Elastic EP replaces expert weights."""
+        model_runner = self.worker.model_runner
+        eplb_state = model_runner.eplb_state
+        if eplb_state is None:
+            return
+        model_state = eplb_state.model_states.get(hash_config_cached(model_runner.model_config))
+        if model_state is not None and isinstance(model_state.communicator, AscendHixlEplbCommunicator):
+            eplb_state.drain_async()
+            model_state.communicator._close()
+
     def switch_and_remove(self) -> None:
+        self._close_hixl_communicator()
         super().switch_and_remove()
         retired_mc2 = _replace_ascend_active_groups(mc2=None)
         if retired_mc2 is not None:
@@ -601,7 +619,7 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
             retired_mc2.destroy()
 
     def _activate_ascend_standby_groups(self):
-        retired_mc2 = _replace_ascend_active_groups(**pop_ascend_standby_groups())
+        retired_mc2 = _replace_ascend_active_groups(mc2=pop_ascend_standby_groups())
         moe_modules = [module for module in self.worker.model_runner.model.modules() if is_moe_layer(module)]
         for module in moe_modules:
             module.moe_config.tp_group = get_tp_group()
@@ -611,6 +629,7 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
         return retired_mc2
 
     def switch_and_prepare(self):
+        self._close_hixl_communicator()
         retired_groups = super().switch_and_prepare()
         retired_mc2 = self._activate_ascend_standby_groups()
         self._setup_moe_comm_and_quant_method()
@@ -731,6 +750,7 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
             return
 
         if not is_existing_worker:
+            self._close_hixl_communicator()
             # New workers already use the new upstream DP/EP groups and do not
             # run switch_and_prepare. Install the MC2 group they created in
             # prepare_new_worker before expert mapping initializes MoE comms.

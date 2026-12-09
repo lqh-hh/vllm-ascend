@@ -63,6 +63,7 @@ def test_update_mapping_refreshes_ascend_routing_without_replacing_state(capacit
 
 def test_uses_upstream_policy_and_async_worker_lifecycle():
     state = AscendEplbState.__new__(AscendEplbState)
+    state.parallel_config = SimpleNamespace(enable_elastic_ep=False)
     state._hixl_session = None
     state._close_error = None
     state._suspended = False
@@ -331,9 +332,10 @@ def test_sync_rearrange_refreshes_all_model_routing_tables(monkeypatch):
     sentinel = object()
     model_states = {"model": object()}
 
-    def upstream_rearrange(self, is_profile=False, rank_mapping=None):
+    def upstream_rearrange(self, is_profile=False, rank_mapping=None, use_last_expert_load=False):
         assert not is_profile
         assert rank_mapping == {0: 0}
+        assert use_last_expert_load
         return sentinel
 
     refresh = MagicMock()
@@ -350,7 +352,7 @@ def test_sync_rearrange_refreshes_all_model_routing_tables(monkeypatch):
     state.is_async = False
     state.model_states = model_states
 
-    result = state.rearrange(rank_mapping={0: 0})
+    result = state.rearrange(rank_mapping={0: 0}, use_last_expert_load=True)
 
     assert result is sentinel
     refresh.assert_called_once_with(model_states["model"])
@@ -360,7 +362,7 @@ def test_async_rearrange_defers_routing_refresh_to_workspace_hook(monkeypatch):
     monkeypatch.setattr(
         upstream_eplb_state.EplbState,
         "rearrange",
-        lambda self, is_profile=False, rank_mapping=None: None,
+        lambda self, is_profile=False, rank_mapping=None, use_last_expert_load=False: None,
     )
     refresh = MagicMock()
     monkeypatch.setattr(eplb_state, "refresh_model_routing_tables", refresh)
@@ -491,6 +493,7 @@ def test_init_sets_cuda_device_index_for_npu(monkeypatch):
 
 def _shutdown_state():
     state = AscendEplbState.__new__(AscendEplbState)
+    state.parallel_config = SimpleNamespace(enable_elastic_ep=False)
     state._hixl_session = None
     state._close_error = None
     state._suspended = False
@@ -780,7 +783,9 @@ def test_ratio_gated_export_lifecycle_and_rank0_only_write(monkeypatch, tmp_path
     )
     monkeypatch.setattr(eplb_state, "all_reduce", fake_reduce)
     monkeypatch.setattr(
-        upstream_eplb_state.EplbState, "rearrange", lambda self, is_profile=False, rank_mapping=None: None
+        upstream_eplb_state.EplbState,
+        "rearrange",
+        lambda self, is_profile=False, rank_mapping=None, use_last_expert_load=False: None,
     )
     monkeypatch.setattr(eplb_state, "refresh_model_routing_tables", MagicMock())
 

@@ -4,7 +4,6 @@
 """Ascend-owned extensions for the upstream EPLB state."""
 
 import inspect
-import socket
 import sys
 import threading
 import time
@@ -145,6 +144,7 @@ class AscendEplbLayerState(_eplb_state.EplbLayerState):
             logical_to_physical_map,
             logical_replica_count,
         )
+        self._set_local_expert_range(expert_load_view)
         self.refresh_expert_replica_routing_table()
 
     def record_load(

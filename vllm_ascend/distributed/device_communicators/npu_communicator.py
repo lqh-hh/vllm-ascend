@@ -183,15 +183,6 @@ class _NpuAll2AllManager:
         if self._elastic_info is not None:
             self._elastic_info.copy_(self._elastic_info_host, non_blocking=True)
 
-    # Elastic-EP hooks that upstream calls unconditionally. NPU routes MoE
-    # communication through MC2/all_gather and never reuses kernels across EP
-    # rank changes, so these are no-ops.
-    def stage_ep_size(self) -> None:
-        pass
-
-    def commit_ep_size(self) -> None:
-        pass
-
 
 class NPUCommunicator(DeviceCommunicatorBase):
     def __init__(

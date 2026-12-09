@@ -32,10 +32,11 @@ def register_stateless_coordinator_pgs(coordinator: StatelessGroupCoordinator | 
     """Register CPU and device groups after coordinator construction."""
     if not isinstance(coordinator, StatelessGroupCoordinator):
         return
+    rank_map = {global_rank: group_rank for group_rank, global_rank in enumerate(coordinator.ranks)}
     if coordinator.cpu_group is not None:
-        _register_pg(coordinator.cpu_group, "gloo")
+        _register_pg(coordinator.cpu_group, "gloo", rank_map)
     if coordinator.device_group is not None:
-        _register_pg(coordinator.device_group, coordinator.backend)
+        _register_pg(coordinator.device_group, coordinator.backend, rank_map)
 
 
 def unregister_stateless_coordinator_pgs(coordinator: StatelessGroupCoordinator | None) -> None:

@@ -302,6 +302,7 @@ def test_communicator_factory_creates_ascend_hixl_communicator(monkeypatch):
     communicator = object()
     hixl_cls = MagicMock(return_value=communicator)
     monkeypatch.setattr(patch_eplb, "AscendHixlEplbCommunicator", hixl_cls)
+    monkeypatch.setattr(patch_eplb, "get_current_vllm_config_or_none", lambda: None)
     coordinator = MagicMock()
     weights = [[object()]]
     buffer = [object()]
@@ -318,6 +319,7 @@ def test_communicator_factory_creates_ascend_hixl_communicator(monkeypatch):
         cpu_group=coordinator.cpu_group,
         all_expert_weights=weights,
         expert_buffer=buffer,
+        defer_init=True,
     )
 
 

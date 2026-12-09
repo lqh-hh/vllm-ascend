@@ -617,10 +617,16 @@ def _shared_models(monkeypatch, *, peer_metadata=None):
     device = session._device
     models = {
         "draft": eplb_communicator.AscendHixlEplbCommunicator(
-            session._cpu_group, [[_Tensor(1100, device, (2, 8), 64)]], [_Tensor(2100, device, (2, 8), 64)]
+            session._cpu_group,
+            [[_Tensor(1100, device, (2, 8), 64)]],
+            [_Tensor(2100, device, (2, 8), 64)],
+            defer_init=False,
         ),
         "main": eplb_communicator.AscendHixlEplbCommunicator(
-            session._cpu_group, [[_Tensor(1000, device)], [_Tensor(3000, device)]], [_Tensor(2000, device)]
+            session._cpu_group,
+            [[_Tensor(1000, device)], [_Tensor(3000, device)]],
+            [_Tensor(2000, device)],
+            defer_init=False,
         ),
     }
     return session, models, engine
@@ -629,8 +635,8 @@ def _shared_models(monkeypatch, *, peer_metadata=None):
 def test_main_and_draft_share_registration_but_keep_transfer_metadata(monkeypatch):
     session, models, engine = _shared_models(monkeypatch)
     assert engine.initializations == 0
-    with pytest.raises(RuntimeError, match="initialized before migration"):
-        models["draft"].set_stream(None)
+    with pytest.raises(RuntimeError, match="initialized eagerly"):
+        models["draft"].set_transfer_context(np.arange(4), layer_idx=0)
     session.initialize(models)
     assert engine.initializations == 1
     assert len(engine.registered) == 1
