@@ -103,9 +103,8 @@ def _reload_local_slots(
 ) -> int:
     """Reload all local (layer, expert) pairs in scheme-uniform chunks.
 
-    Pairs are grouped by (scheme, per-slot layout) so every stacked chunk is
-    shape- and dtype-uniform; the layout comes from the runtime slots, so a new
-    scheme needs no change here.
+    Pairs are grouped by scheme and slot layout so each chunk can use the same
+    transfer path.
     """
     groups: dict[tuple, list[tuple[int, int]]] = {}
     for (layer_idx, logical_id), slot in sorted(local_slots.items()):
@@ -113,17 +112,19 @@ def _reload_local_slots(
         if getattr(routed, "w13_bias", None) is not None or getattr(routed, "w2_bias", None) is not None:
             raise NotImplementedError("[FT] scale_down weight reload does not support MoE expert bias yet.")
         reload_scheme = _resolve_scheme(routed)
+        quant_method = getattr(routed.quant_method, "quant_method", routed.quant_method)
+        cast_weights = not getattr(quant_method, "use_stacked_eplb_weights", False)
         layout = []
         for attr in reload_scheme.pipelines:
             tensor = _slot_tensor(routed, attr, slot)
             layout.append((attr, tensor.shape, tensor.dtype))
-        groups.setdefault((reload_scheme, tuple(layout)), []).append((layer_idx, logical_id))
+        groups.setdefault((reload_scheme, cast_weights, tuple(layout)), []).append((layer_idx, logical_id))
 
     reloaded = 0
-    for (reload_scheme, _layout), layer_experts in groups.items():
+    for (reload_scheme, cast_weights, _layout), layer_experts in groups.items():
         for start in range(0, len(layer_experts), _RELOAD_CHUNK_SIZE):
             chunk = layer_experts[start : start + _RELOAD_CHUNK_SIZE]
-            reloaded += _reload_chunk(reload_scheme, routed_layers, chunk, local_slots, expert_weights)
+            reloaded += _reload_chunk(reload_scheme, routed_layers, chunk, local_slots, expert_weights, cast_weights)
     return reloaded
 
 
@@ -150,12 +151,12 @@ def _reload_chunk(
     layer_experts: list[tuple[int, int]],
     local_slots: dict[tuple[int, int], int],
     expert_weights: dict[tuple[int, int], dict[str, torch.Tensor]],
+    cast_weights: bool,
 ) -> int:
     """Apply one chunk of pairs sharing a scheme and per-slot layout.
 
-    Assemble on the CPU pool, then do one H2D and one layout cast per attribute
-    for the whole stack, and one non-blocking copy per slot drained by a single
-    sync -- instead of doing all of that per pair.
+    Assemble on the CPU pool, then do one H2D transfer and any required layout
+    cast per attribute. Keep ND for stacked W8A8 EPLB weights.
     """
     # CPU phase: assemble pairs in parallel (read-only shared state).
     assemble = partial(
@@ -164,8 +165,7 @@ def _reload_chunk(
     with ThreadPoolExecutor(max_workers=min(len(layer_experts), _GATHER_MAX_WORKERS)) as pool:
         per_expert = list(pool.map(assemble, layer_experts))
 
-    # Device phase: one H2D and one layout cast per attribute. Landing at the
-    # slot's dtype covers every scheme (int8 weights, int64 bit scales, fp32).
+    # Landing at the slot's dtype covers every scheme (int8 weights, int64 bit scales, fp32).
     first_layer = routed_layers[layer_experts[0][0]]
     first_slot = local_slots[layer_experts[0]]
     device_tensors: dict[str, torch.Tensor] = {}
@@ -173,14 +173,15 @@ def _reload_chunk(
         ref = _slot_tensor(first_layer, attr, first_slot)
         stacked = torch.stack([expert[attr] for expert in per_expert])
         device_tensors[attr] = stacked.to(device=ref.device, dtype=ref.dtype)
-    for attr in _WEIGHT_ATTRS:
-        device_tensors[attr] = scheme.cast_layout(device_tensors[attr])
+    if cast_weights:
+        for attr in _WEIGHT_ATTRS:
+            device_tensors[attr] = scheme.cast_layout(device_tensors[attr])
 
     # Scatter phase: non-blocking copies drained by one sync.
     for i, layer_expert in enumerate(layer_experts):
         layer, slot = routed_layers[layer_expert[0]], local_slots[layer_expert]
-        for attr in device_tensors:
-            _slot_tensor(layer, attr, slot).copy_(device_tensors[attr][i], non_blocking=True)
+        for attr, stacked in device_tensors.items():
+            _slot_tensor(layer, attr, slot).copy_(stacked[i], non_blocking=True)
         if "w13_weight_scale_fp32" in device_tensors:
             for packed_attr, scale_attr in (
                 ("fused_w1_scale", "w13_weight_scale_fp32"),

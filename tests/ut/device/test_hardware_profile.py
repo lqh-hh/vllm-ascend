@@ -81,6 +81,8 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.BGMV_SGMV_META_REGISTRATION,
             HardwareCapability.CANN_MEGAMOE,
             HardwareCapability.CANN_MEGAMOE_MXFP,
+            HardwareCapability.W8A8_GMM_REQUIRES_STACKED_WEIGHTS,
+            HardwareCapability.FT_SELECTIVE_HCCL_RESUME,
             HardwareCapability.CHUNKED_PREFILL_PHASE_SPLIT,
             HardwareCapability.CLUSTER_CPU_TOPOLOGY,
             HardwareCapability.DSA_C128_STATE_SMALL_BLOCK_SIZES,

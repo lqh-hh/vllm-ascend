@@ -2,6 +2,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import torch
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import (
@@ -239,3 +240,54 @@ class TestAscendW8A8FusedMoEMethod(TestBase):
         self.assertIs(weight_views[1], layer.w2_weight_list)
         self.assertIs(weight_views[-2], layer.fused_w1_scale_list)
         self.assertIs(weight_views[-1], layer.fused_w2_scale_list)
+
+    def test_stacked_eplb_weights_skip_nz_cast(self):
+        layer = create_moe_layer(
+            num_experts=self.num_experts, hidden_size=self.hidden_size, intermediate_size=self.intermediate_size
+        )
+        expected_w13 = layer.w13_weight.data.transpose(-2, -1).contiguous()
+        expected_w2 = layer.w2_weight.data.transpose(-2, -1).contiguous()
+        self.quant_method.use_stacked_eplb_weights = True
+        module = "vllm_ascend.quantization.methods.w8a8.w8a8_dynamic"
+        with (
+            patch(f"{module}.get_ascend_config", return_value=SimpleNamespace(enable_fused_mc2=0)),
+            patch(f"{module}.use_cann_megamoe", return_value=False),
+            patch(f"{module}.get_current_vllm_config"),
+            patch("torch_npu.npu_format_cast") as cast,
+        ):
+            self.quant_method.process_weights_after_loading(layer)
+
+        cast.assert_not_called()
+        weight_views = self.quant_method.get_eplb_weight_views(layer)
+        torch.testing.assert_close(weight_views[0], expected_w13)
+        torch.testing.assert_close(weight_views[1], expected_w2)
+
+    def test_mc2_stacked_nd_eplb_uses_unfused_gmm(self):
+        self.quant_method.use_stacked_eplb_weights = True
+        mlp_input = SimpleNamespace(
+            hidden_states=torch.empty(2, 4),
+            dynamic_scale=None,
+            layer=None,
+            activation=MoEActivation.SILU,
+            fusion=True,
+            dynamic_eplb=False,
+        )
+        module = "vllm_ascend.quantization.methods.w8a8.w8a8_dynamic"
+        gmm_output = torch.empty(2, 8)
+        expected = (torch.empty(2, 4, dtype=torch.int8), torch.empty(2))
+        with (
+            patch(f"{module}._EXTRA_CTX", SimpleNamespace(moe_comm_type=MoECommType.MC2)),
+            patch(f"{module}.HAS_TRITON", True),
+            patch(f"{module}._custom_gmm_swiglu_enabled", return_value=False),
+            patch(f"{module}.dispose_tensor"),
+            patch.object(self.quant_method, "_quant_hidden_states", return_value=(None, None)),
+            patch.object(self.quant_method, "_get_mlp_weights", return_value=([], [], [], [])),
+            patch.object(self.quant_method, "apply_gmm1", return_value=gmm_output) as gmm,
+            patch("torch_npu.npu_swiglu") as swiglu,
+            patch("torch_npu.npu_dynamic_quant", return_value=expected),
+        ):
+            result = self.quant_method.apply_gmm1_act_quant(mlp_input)
+        gmm.assert_called_once_with(mlp_input)
+        swiglu.assert_called_once_with(gmm_output)
+        self.assertIs(result[0], expected[0])
+        self.assertIs(result[1], expected[1])

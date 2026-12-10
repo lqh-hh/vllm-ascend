@@ -68,6 +68,11 @@ class HardwareCapability(Enum):
     CANN_MEGAMOE = auto()
     # Allow A5 MegaMoe's MXFP-only path and its A5-specific calling conventions.
     CANN_MEGAMOE_MXFP = auto()
+    # INT8 W8A8 grouped matmul requires a single stacked weight tensor.
+    W8A8_GMM_REQUIRES_STACKED_WEIGHTS = auto()
+    # Fault recovery must defer HCCL resume until the command can exclude
+    # inactive EPLB communicators that still contain failed URMA peers.
+    FT_SELECTIVE_HCCL_RESUME = auto()
     # Split a mixed chunked-prefill batch into separate prefill and decode FIA calls.
     CHUNKED_PREFILL_PHASE_SPLIT = auto()
     # Build CPU-affinity pools from the cluster-aware CPU topology.
@@ -348,6 +353,8 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.BGMV_SGMV_META_REGISTRATION,
                     HardwareCapability.CANN_MEGAMOE,
                     HardwareCapability.CANN_MEGAMOE_MXFP,
+                    HardwareCapability.W8A8_GMM_REQUIRES_STACKED_WEIGHTS,
+                    HardwareCapability.FT_SELECTIVE_HCCL_RESUME,
                     HardwareCapability.CHUNKED_PREFILL_PHASE_SPLIT,
                     HardwareCapability.CLUSTER_CPU_TOPOLOGY,
                     HardwareCapability.DSA_C128_STATE_SMALL_BLOCK_SIZES,

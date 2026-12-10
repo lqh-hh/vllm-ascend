@@ -6,10 +6,12 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch_npu
+from torch.distributed import ProcessGroup, distributed_c10d
 from vllm.distributed.eplb.eplb_state import _commit_eplb_maps
 from vllm.distributed.parallel_state import (
     get_dp_group,
     get_ep_group,
+    get_eplb_group,
     get_pcp_group,
     get_tp_group,
 )
@@ -30,6 +32,7 @@ from vllm.v1.worker.sentinel.gpu_worker_sentinel import (
 import vllm_ascend.envs as envs_ascend
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import use_cann_megamoe
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.eplb.eplb_state import refresh_model_routing_tables
 from vllm_ascend.distributed.parallel_state import (
     set_v3_elastic_info_from_ep,
@@ -53,7 +56,7 @@ _sentinel: "WorkerSentinel | None" = None
 
 
 def fault_barrier_wrapper(func: Callable):
-    """Quarantine and reset the worker, then propagate its first fault."""
+    """Quarantine the worker when a device-touching method faults."""
 
     def wrapped(self, *args, **kwargs):
         sentinel = _sentinel
@@ -72,13 +75,16 @@ def fault_barrier_wrapper(func: Callable):
                 getattr(self, "rank", "worker"),
                 exc,
             )
-            try:
-                sentinel.reset_device()
-            except Exception:
-                logger.exception(
-                    "[FT] self device reset failed on %s.",
-                    getattr(self, "rank", "worker"),
-                )
+            # Diagnostics only need the CPU mask. Defer the device reset so
+            # recovery knows which peers have been permanently removed.
+            if not sentinel.selective_hccl_resume:
+                try:
+                    sentinel.reset_device()
+                except Exception:
+                    logger.exception(
+                        "[FT] self device reset failed on %s.",
+                        getattr(self, "rank", "worker"),
+                    )
             return EMPTY_MODEL_RUNNER_OUTPUT
 
     return wrapped
@@ -99,6 +105,7 @@ class WorkerSentinel(GPUWorkerSentinel):
         # Set once a device-touching method faults, to keep this worker off the
         # device until FT recovery rebuilds the groups.
         self.worker_faulted = False
+        self.selective_hccl_resume = get_current_hardware_profile().supports(HardwareCapability.FT_SELECTIVE_HCCL_RESUME)
         _sentinel = self
         self.ft_replay_debug = envs_ascend.VLLM_ASCEND_FT_REPLAY_DEBUG
 
@@ -110,7 +117,7 @@ class WorkerSentinel(GPUWorkerSentinel):
         """Report the dead-rank mask (upstream convention: 0=live, 1=dead)."""
         return {"mask": get_ep_all2all_manager().query_active_mask().tolist()}
 
-    def reset_device(self) -> None:
+    def reset_device(self, *, retired_eplb_group: ProcessGroup | None = None) -> None:
         trace_moe_distribute_v3_contexts("before_reset_cached", read_device=False)
         self._trace_recovery("reset.begin")
         NPUPlatform.set_device(self.device)
@@ -118,7 +125,17 @@ class WorkerSentinel(GPUWorkerSentinel):
         self._trace_recovery("reset.device_stopped")
         torch_npu.npu.restart_device(self.device.index)
         self._trace_recovery("reset.device_restarted")
-        torch_npu.distributed.reinit_process_group(None, False)
+        if retired_eplb_group is None:
+            torch_npu.distributed.reinit_process_group(None, False)
+        else:
+            # torch_npu's rebuild_link=False resumes all registered HCCL
+            # groups, even when a specific group is passed. EPLB is suppressed
+            # after scale-down and its old channels still expect the dead peer.
+            logger.info("[FT] Skipping retired EPLB HCCL group %s", retired_eplb_group.group_name)
+            npu_device = torch.device("npu")
+            for group in tuple(distributed_c10d._pg_map):
+                if group is not retired_eplb_group and npu_device in group._device_types:
+                    group._get_backend(npu_device).resume_hccl_comm(self.device.index)
         self._trace_recovery("reset.groups_reinitialized; device_sync.begin")
         torch.npu.synchronize()
         self._trace_recovery("reset.device_sync.done")
@@ -131,7 +148,14 @@ class WorkerSentinel(GPUWorkerSentinel):
     def retry(self, ft_request: FaultToleranceRequest):
         # Reset first so hung device collectives are aborted, then run the
         # base flow and lift the quarantine after the groups are rebuilt.
-        self.reset_device()
+        if (
+            self.selective_hccl_resume
+            and self.worker.model_runner.eep_eplb_suppressed
+            and ft_request.params["dead_dp_ranks"]
+        ):
+            self.reset_device(retired_eplb_group=get_eplb_group().device_group)
+        else:
+            self.reset_device()
         super().retry(ft_request)
         if envs_ascend.VLLM_ASCEND_ENABLE_MOE_DISTRIBUTE_V3 and not use_cann_megamoe(self.worker.vllm_config):
             # The rebuilt CPU groups contain only survivors. Wait until every
