@@ -24,7 +24,7 @@ from vllm_ascend.distributed.elastic_ep.dp_collective import (
 _original_init = EngineCore.__init__
 _original_step = EngineCore.step
 _original_step_with_batch_queue = EngineCore.step_with_batch_queue
-_original_execute_dummy_batch = EngineCore.execute_dummy_batch
+_original_execute_dummy_batch = DPEngineCoreProc.execute_dummy_batch
 _original_has_global_unfinished_reqs = DPEngineCoreProc._has_global_unfinished_reqs
 _original_eep_commit_pause_mode = DPAsyncMPClient._eep_commit_pause_mode
 _original_scaling_state_init = ElasticEPScalingState.__init__
@@ -142,14 +142,12 @@ def _step_with_batch_queue(self):
 
     # Process only an already submitted batch; draining never schedules another.
     future, scheduler_output, exec_model_fut = batch_queue.pop()
-    with (
-        self.capture_iteration_details(scheduler_output) as iteration_details,
-        self.log_error_detail(scheduler_output),
-    ):
+    with self.log_error_detail(scheduler_output):
         model_output = future.result()
         if model_output is None:
             exec_model_fut.result()
             raise RuntimeError("unexpected error")
+    iteration_details = self._untimed_iteration_details(scheduler_output)
     self._process_aborts_queue()
     outputs = self.scheduler.update_from_output(scheduler_output, model_output)
     self._attach_iteration_details(outputs, iteration_details)
@@ -206,7 +204,7 @@ if SUPPORTS_FAULT_SCALE_UP:
     ElasticEPScalingState.__init__ = _init_scaling_state
     EngineCore.step = _step
     EngineCore.step_with_batch_queue = _step_with_batch_queue
-    EngineCore.execute_dummy_batch = _execute_dummy_batch
+    DPEngineCoreProc.execute_dummy_batch = _execute_dummy_batch
     DPEngineCoreProc._has_global_unfinished_reqs = _has_global_unfinished_reqs
     DPAsyncMPClient._eep_commit_pause_mode = _eep_commit_pause_mode
     ExternalElasticEPScaleCoordinator.prepare = _prepare_external_scale

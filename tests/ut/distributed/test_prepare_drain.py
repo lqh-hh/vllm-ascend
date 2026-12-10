@@ -325,7 +325,7 @@ def test_pending_result_wait_keeps_engine_available_for_boundary_exchange(drain_
     drain, state, _ = drain_state
     engine = state.engine_core
     engine.eep_scaling_state = SimpleNamespace(prepare_controller=drain)
-    engine.capture_iteration_details = lambda output: nullcontext(None)
+    engine._untimed_iteration_details = MagicMock(return_value=None)
     engine.log_error_detail = lambda output: nullcontext()
     engine._process_aborts_queue = MagicMock()
     engine._attach_iteration_details = MagicMock()
@@ -355,6 +355,7 @@ def test_pending_result_wait_keeps_engine_available_for_boundary_exchange(drain_
     assert patch_elastic_ep._step_with_batch_queue(engine) == (engine.scheduler.update_from_output.return_value, False)
     engine.scheduler.schedule.assert_not_called()
     engine.scheduler.update_from_output.assert_called_once_with(scheduled, {})
+    engine._untimed_iteration_details.assert_called_once_with(scheduled)
     assert not engine.batch_queue
     assert state._prepare_workers()
     state._collective_rpc.assert_called_once()
@@ -362,6 +363,7 @@ def test_pending_result_wait_keeps_engine_available_for_boundary_exchange(drain_
     assert state.engine_core.step_counter == 0
 
 
+@pytest.mark.skipif(not SUPPORTS_FAULT_SCALE_UP, reason="Requires the vLLM fault scale-up protocol")
 def test_catch_up_dummy_wait_does_not_block_or_submit_twice(drain_state, monkeypatch):
     from vllm_ascend.patch.platform import patch_elastic_ep
 
@@ -379,11 +381,11 @@ def test_catch_up_dummy_wait_does_not_block_or_submit_twice(drain_state, monkeyp
     monkeypatch.setattr(torch.distributed, "all_gather", gather)
     drain.begin()
     assert not drain.progress()
-    patch_elastic_ep._execute_dummy_batch(state.engine_core)
+    patch_elastic_ep.DPEngineCoreProc.execute_dummy_batch(state.engine_core)
     submitted = drain._dummy_future
     try:
         assert not drain.progress()
-        patch_elastic_ep._execute_dummy_batch(state.engine_core)
+        patch_elastic_ep.DPEngineCoreProc.execute_dummy_batch(state.engine_core)
         assert drain._dummy_future is submitted
         assert local_states[-1] == [5, 5, 1]
         state._collective_rpc.assert_not_called()
