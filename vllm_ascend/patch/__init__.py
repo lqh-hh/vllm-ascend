@@ -33,7 +33,9 @@
 #           ExternalElasticEPScaleCoordinator.prepare.
 #   Why: MegaMoe restore needs a common Worker boundary and preserves serving graphs.
 #        The vLLM frontend currently requires NIXL EP to refill faulted ranks.
-#   How: Attach the Ascend prepare controller, select keep for local capture,
+#   How: The DP class selected by patch_engine_core handles FT prepare consensus
+#        and draining. Balance and DyntraLB inherit the same DP hooks.
+#        Attach the Ascend prepare controller, select keep for local capture,
 #        and allow full refills through a frontend-only config view while
 #        retaining the actual Ascend backend for Workers.
 #   Related PR: No upstream hooks for prepare, commit pause, or refill validation.

@@ -71,12 +71,12 @@ from vllm.v1.core.sched.output import IterationDetails, KVConnectorBlockState, N
 from vllm.v1.core.sched.request_queue import SchedulingPolicy
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine import EngineCoreEventType
-from vllm.v1.engine.core import DPEngineCoreProc
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.utils import record_function_or_nullcontext
 
 from vllm_ascend.ascend_config import init_ascend_config
 from vllm_ascend.core.scheduler_output import make_cached_request_data, take_step_cache_operations
+from vllm_ascend.patch.platform.patch_elastic_ep import AscendElasticDPEngineCoreProc as DPEngineCoreProc
 from vllm_ascend.utils import vllm_version_is
 
 
