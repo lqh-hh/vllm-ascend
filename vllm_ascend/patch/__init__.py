@@ -33,20 +33,14 @@
 #           ExternalElasticEPScaleCoordinator.prepare.
 #   Why: MegaMoe restore needs a common Worker boundary and preserves serving graphs.
 #        The vLLM frontend currently requires NIXL EP to refill faulted ranks.
-#   How: Attach the Ascend prepare controller, select keep for local capture,
+#   How: The DP class selected by patch_engine_core handles FT prepare consensus
+#        and draining. Balance and DyntraLB inherit the same DP hooks.
+#        Attach the Ascend prepare controller, select keep for local capture,
 #        and allow full refills through a frontend-only config view while
 #        retaining the actual Ascend backend for Workers.
 #   Related PR: No upstream hooks for prepare, commit pause, or refill validation.
 #   Future plan: Use upstream hooks when available and remove the refill override
 #                once the frontend validates backend capabilities.
-# --------------------------------
-# * platform/patch_dp_supervisor.py:
-#   Target: vllm.entrypoints.launchers.dp_supervisor._build_device_ids.
-#   Why: Multi-port external load balancing assigns too few devices to each
-#        local DP rank when prefill context parallelism is enabled.
-#   How: Size each child's device slice using TP * PP * PCP.
-#   Related PR: https://github.com/vllm-project/vllm/pull/69664
-#   Future plan: Remove once both the release and verified-main pins include the fix.
 # --------------------------------
 # * vllm_ascend/hisparse/host_pool.py (HiSparse backend initialization):
 #   Target: vllm.v1.hisparse.runtime.allocate_pinned_host_pool.
