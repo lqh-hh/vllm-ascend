@@ -1363,12 +1363,14 @@ class TestNPUWorker(TestBase):
             if vllm_version_is("0.35.0"):
                 mock_allocator.use_memory_pool.assert_called_once_with(tag="weights")
                 mock_context.__enter__.assert_called_once()
-                worker.model_runner.load_model.assert_called_once_with()
+                worker.model_runner.load_model.assert_called_once_with(load_dummy_weights=False)
             else:
                 assert mock_allocator.use_memory_pool.call_args_list == [call(tag="weights"), call(tag="runtime")]
                 mock_context.__enter__.assert_not_called()
                 worker.model_runner.load_model.assert_called_once_with(
-                    weights_allocation_context=mock_context, runtime_allocation_context=runtime_context
+                    load_dummy_weights=False,
+                    weights_allocation_context=mock_context,
+                    runtime_allocation_context=runtime_context,
                 )
 
     @patch("vllm_ascend.worker.worker.shared_expert_tp_enable", return_value=False)

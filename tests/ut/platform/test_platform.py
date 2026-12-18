@@ -1222,11 +1222,13 @@ class TestNPUPlatform(TestBase):
         vllm_config = self.mock_vllm_config()
         vllm_config.parallel_config.enable_eplb = True
         vllm_config.parallel_config.enable_elastic_ep = True
+        vllm_config.parallel_config.enable_fault_tolerance = True
         vllm_config.parallel_config.eplb_config = SimpleNamespace(
             use_async=True,
+            rebalance=True,
             communicator=None,
         )
-        ascend_eplb_config = SimpleNamespace(stair_config=object())
+        ascend_eplb_config = SimpleNamespace(mode="dynamic", stair_config=object())
 
         with (
             patch.dict("os.environ", {}, clear=True),
@@ -1241,6 +1243,7 @@ class TestNPUPlatform(TestBase):
                     vllm_config.parallel_config.eplb_config.communicator = communicator
                     patch_eplb._mark_auto_selected(vllm_config.parallel_config.eplb_config)
                     _validate_eplb_config(vllm_config)
+                    _fix_upstream_eplb_config(vllm_config, SimpleNamespace(eplb_config=ascend_eplb_config))
                     self.assertIs(
                         patch_eplb.resolve_ascend_eplb_communicator(vllm_config.parallel_config, ascend_eplb_config),
                         ascend_eplb_config.stair_config,
