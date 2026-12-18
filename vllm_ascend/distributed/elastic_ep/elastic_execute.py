@@ -1,7 +1,6 @@
 # Adapted from vLLM's elastic_execute.py with Ascend-specific changes:
 # NPU/ACL graphs, quantized weight transfer, MC2 groups, and torch-gloo EPLB.
 
-import gc
 from collections.abc import Iterable, Sequence
 from contextlib import contextmanager
 from functools import partial
@@ -11,7 +10,6 @@ import torch
 import torch.nn as nn
 import vllm.distributed.elastic_ep.elastic_execute as upstream_elastic_execute
 from torch.distributed import P2POp
-from vllm.compilation.wrapper import reset_compile_wrapper
 from vllm.config import set_current_vllm_config
 from vllm.config.utils import hash_config_cached
 from vllm.distributed import get_dp_group, get_ep_group, get_tp_group
@@ -29,7 +27,6 @@ from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
 from vllm.distributed.utils import get_cached_tcp_store_client
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
-from vllm.platforms import current_platform
 from vllm.utils import is_moe_layer
 from vllm.v1.attention.backend import AttentionImplBase
 from vllm.v1.engine import ReconfigureDistributedRequest, ReconfigureRankType
@@ -37,12 +34,7 @@ from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.workspace import lock_workspace, unlock_workspace
 
 from vllm_ascend.ascend_forward_context import MoECommType, _is_decode_only_node
-from vllm_ascend.compilation.acl_graph import (
-    ACLGraphWrapper,
-    reset_graph_params,
-    set_draft_graph_params,
-    set_graph_params,
-)
+from vllm_ascend.compilation.acl_graph import ACLGraphWrapper
 from vllm_ascend.distributed.elastic_ep import SUPPORTS_FAULT_SCALE_UP, capture_enabled_key
 from vllm_ascend.distributed.elastic_ep.mega_moe_capture import MegaMoeCaptureState, ep_to_mc2_ranks
 from vllm_ascend.distributed.elastic_ep.standby_state import (
@@ -172,8 +164,12 @@ def ascend_batch_transfer_weights(
 def setup_moe_comm_and_quant_method(module: nn.Module) -> None:
     # Initialize EP and MC2 in the same order on existing and new ranks;
     # scale-up quant methods may not have a cached MC2 group name yet.
-    setup_moe_comm_method(module.moe_config)
     quant_method = getattr(module.routed_experts.quant_method, "quant_method", None)
+    setup_moe_comm_method(
+        module.moe_config,
+        module.routed_experts.quant_type,
+        packed_weights=getattr(quant_method, "deepgemm_packed_weights", None),
+    )
     if hasattr(quant_method, "moe_all_to_all_group_name"):
         try:
             device_group = get_mc2_group().device_group
@@ -422,31 +418,8 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
         if self.worker.vllm_config.parallel_config.enable_dbo:
             raise RuntimeError("DBO is not yet supported in elastic EP")
 
+        super()._release_cuda_graphs()
         ACLGraphWrapper.clear_all_graphs()
-
-        torch.compiler.reset()
-        with set_current_vllm_config(self.worker.vllm_config):
-            reset_compile_wrapper(self.worker.model_runner.get_model())
-
-        reset_graph_params()
-
-        mgr = self.worker.model_runner.cudagraph_manager
-        if mgr is not None:
-            mgr.graphs.clear()
-            mgr._graphs_captured = False
-            # NPU graph pools cache old allocations; a fresh pool is
-            # required before re-capture (NPUCachingAllocator.cpp:2106).
-            mgr.pool = current_platform.graph_pool_handle()
-            if hasattr(mgr, "capture_sizes"):
-                capture_sizes = mgr.capture_sizes
-                if self.worker.model_runner.use_aclgraph:
-                    set_graph_params(capture_sizes)
-                    if self.worker.model_runner.speculative_config:
-                        set_draft_graph_params(capture_sizes)
-
-        gc.collect()
-        torch.npu.synchronize()
-        torch.npu.empty_cache()
 
     def _close_hixl_communicator(self) -> None:
         """Release HIXL registrations before Elastic EP replaces expert weights."""

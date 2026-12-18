@@ -171,7 +171,9 @@ def test_setup_moe_comm_initializes_groups_in_same_order(monkeypatch, has_quant_
     if has_quant_group_name:
         quant_method.moe_all_to_all_group_name = "old-MC2-group"
     module = SimpleNamespace(
-        routed_experts=SimpleNamespace(quant_method=SimpleNamespace(quant_method=quant_method)),
+        routed_experts=SimpleNamespace(
+            quant_type=QuantType.W8A8, quant_method=SimpleNamespace(quant_method=quant_method)
+        ),
         moe_config=SimpleNamespace(ep_size=4),
     )
 
@@ -220,7 +222,7 @@ def test_target_ep_is_ready_before_new_rank_moe_setup(monkeypatch):
     monkeypatch.setattr(f"{comm_module}.MC2CommImpl", MagicMock())
     monkeypatch.setattr(f"{comm_module}.FusedMC2CommImpl", MagicMock())
     module = SimpleNamespace(
-        routed_experts=SimpleNamespace(quant_method=SimpleNamespace(quant_method=None)),
+        routed_experts=SimpleNamespace(quant_type=QuantType.W8A8, quant_method=SimpleNamespace(quant_method=None)),
         moe_config=SimpleNamespace(ep_size=4),
     )
     setup_moe_comm_and_quant_method(module)

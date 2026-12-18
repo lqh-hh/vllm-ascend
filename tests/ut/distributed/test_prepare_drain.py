@@ -86,6 +86,7 @@ def test_commit_keeps_requests_only_for_prepared_mega_restore(monkeypatch, phase
         bootstrap=bootstrap,
         dp_rank=1,
         num_redundant_experts=128,
+        scale_up=not scale_down,
         handshake_server=None,
     )
     coordinator = SimpleNamespace(prepared_scale=None if phase == "unprepared" else prepared)

@@ -166,6 +166,7 @@ class WorkerSentinel(GPUWorkerSentinel):
         if not vllm_version_is("0.35.0"):
             # NPU uses its own backend validation but inherits Core's scale-down cleanup.
             self._device_cleanup_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="FTDeviceCleanup")
+        self._eplb_cleanup_threads: list[threading.Thread] = []
         _sentinel = self
 
     def query_mask(self, ft_request: FaultToleranceRequest) -> dict:
