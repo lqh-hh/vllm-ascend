@@ -20,6 +20,7 @@ from torch.distributed import ReduceOp, all_gather_object, all_reduce
 from vllm.config.utils import hash_config_cached
 from vllm.distributed import get_ep_group, get_eplb_group
 from vllm.distributed import parallel_state as _parallel_state
+from vllm.distributed.eplb import async_worker
 from vllm.distributed.eplb import eplb_state as _eplb_state
 from vllm.distributed.eplb.policy import AbstractEplbPolicy
 from vllm.distributed.parallel_state import (
@@ -40,6 +41,7 @@ from vllm_ascend.distributed.eplb.eplb_communicator import AscendHixlEplbCommuni
 from vllm_ascend.distributed.eplb.placement import PlacementExporter
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
 from vllm_ascend.distributed.eplb.policy.factory import create_eplb_policy
+from vllm_ascend.distributed.eplb.policy.stair import StairEplbPolicy
 from vllm_ascend.distributed.eplb.tensor_ops import (
     build_expert_replica_routing_table,
     count_allgather_tokens,
@@ -604,8 +606,32 @@ class AscendEplbState(_eplb_state.EplbState):
                 "EPLB cleanup failed; worker must terminate before releasing registered memory"
             ) from self._close_error
 
-    def start_async_loop(self, *args, **kwargs) -> None:
+    def _resume_stair_worker(self) -> None:
+        # STAIR owns its planner. Restart only the transfer thread during MegaMoe commit.
+        if not self.is_async or self.async_worker is not None:
+            return
+
+        def run() -> None:
+            try:
+                assert self.device_index is not None
+                torch.accelerator.set_device_index(self.device_index)
+                stream = torch.Stream(device=torch.accelerator.current_accelerator())
+                async_worker.transfer_run_periodically(state=self, stream=stream, is_profile=False)
+            except Exception as exc:
+                self.async_worker_fatal_error = exc
+                logger.exception("Failed to run async STAIR worker after MegaMoe scale-up")
+
+        self.policy_process = None
+        self.async_worker_stop.clear()
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        self.async_worker = worker
+
+    def start_async_loop(self, *args, mega_moe_scale_up: bool = False, **kwargs) -> None:
         if not self._suspended:
+            if mega_moe_scale_up and isinstance(self.policy, StairEplbPolicy):
+                self._resume_stair_worker()
+                return
             # Elastic EP builds the HIXL session lazily on first transfer (owned
             # via bind_session_owner); only the non-elastic path creates it here.
             if not self.parallel_config.enable_elastic_ep:
