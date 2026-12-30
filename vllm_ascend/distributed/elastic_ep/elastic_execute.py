@@ -558,7 +558,7 @@ class AscendElasticEPScalingExecutor(ElasticEPScalingExecutor):
             raise RuntimeError("MegaMoe Elastic EP scale-up requires EPLB state")
         eplb_state.expert_rearrangement_step = 0
         if eplb_state.is_async:
-            eplb_state.start_async_loop()
+            eplb_state.start_async_loop(mega_moe_scale_up=True)
 
     def commit_scale_up(self, is_existing_worker: bool) -> None:
         if self._mega_moe_precommit_capture:

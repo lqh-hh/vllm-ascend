@@ -108,6 +108,10 @@ class StairEplbPolicy(AbstractEplbPolicy):
         self._planner_process: subprocess.Popen[bytes] | None = None
         self._planner_connection: Connection | None = None
 
+    def __reduce__(self):
+        # Async EPLB restarts after scaling. Each process owns its own lazy planner and IPC connection.
+        return type(self), (self.config,)
+
     def _start_planner_process(self) -> None:
         process = self._planner_process
         if process is not None and process.poll() is None:

@@ -81,6 +81,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 from vllm.v1.utils import report_usage_stats
 from vllm.v1.worker import gpu_worker
+from vllm.v1.worker.dp_utils import should_skip_dp_coordination
 from vllm.v1.worker.gpu.async_utils import AsyncOutput
 from vllm.v1.worker.gpu_worker import Worker as GPUWorker
 from vllm.v1.worker.startup_plan import (
@@ -234,11 +235,12 @@ def _min_free_bytes_across_ranks(free_bytes: int) -> int:
     """
     if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
         return free_bytes
-    world = get_world_group()
-    if world.world_size <= 1:
+    # During Elastic EP scale-up only the joining replica's TP ranks warm up together.
+    group = get_tp_group() if should_skip_dp_coordination() else get_world_group()
+    if group.world_size <= 1:
         return free_bytes
     budget = torch.tensor([free_bytes], dtype=torch.int64, device="cpu")
-    torch.distributed.all_reduce(budget, op=torch.distributed.ReduceOp.MIN, group=world.cpu_group)
+    torch.distributed.all_reduce(budget, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group)
     return int(budget.item())
 
 
