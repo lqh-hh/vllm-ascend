@@ -16,11 +16,13 @@ import torch_npu
 
 from vllm_ascend.ops.fused_moe.routed_experts import AscendUnquantizedFusedMoEMethod
 from vllm_ascend.quantization.methods.w4a8.w4a8 import AscendW4A8DynamicFusedMoEMethod
+from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import AscendW4A8MXFPDSDynamicFusedMoEMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import (
     AscendW8A8DynamicFusedMoEMethod,
     flatten_expert_dims,
     scale_from_float_to_int64,
 )
+from vllm_ascend.quantization.nz import fp4_nz_for_dtype
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_NZ,
     ASCEND_QUANTIZATION_METHOD,
@@ -145,8 +147,19 @@ class _QuantReloadDefinition:
         return True
 
 
-def _cast_weights_to_nz(definition: _QuantReloadDefinition, weight: torch.Tensor) -> torch.Tensor:
-    """Cast expert weights to the kernel format: NZ for quantized checkpoints, weight_nz_mode for unquantized ones."""
+def _prepare_weight_stack(
+    definition: _QuantReloadDefinition, stacked: torch.Tensor, destination: torch.Tensor
+) -> torch.Tensor | list[torch.Tensor]:
+    """Reproduce the load-time layout without replacing captured expert storage."""
+    if definition is _DS_MXFP4_DEFINITION:
+        # Transfer the packed bytes once. Each NZ copy needs a separate zero-offset
+        # source, and the semantic FP4 view must be attached after cloning.
+        packed = stacked.to(destination.device)
+        spec = fp4_nz_for_dtype(destination.dtype)
+        return [spec.cast(slot.clone().view(destination.dtype)) for slot in packed.unbind()]
+    weight = stacked.to(device=destination.device, dtype=destination.dtype)
+    if definition is _W8A8_STACKED_DEFINITION:
+        return weight
     if definition.quant_method is AscendUnquantizedFusedMoEMethod:
         return maybe_trans_nz(weight)
     return _to_fractal_nz(weight)
@@ -167,6 +180,10 @@ _W8A8_DYNAMIC_DEFINITION = _QuantReloadDefinition(
             _down_proj("weight_scale"), _apply_stack_transform_to_one_expert(flatten_expert_dims)
         ),
     },
+)
+_W8A8_STACKED_DEFINITION = _QuantReloadDefinition(
+    AscendW8A8DynamicFusedMoEMethod,
+    _W8A8_DYNAMIC_DEFINITION.pipelines,
 )
 _W8A8_FUSED_DEFINITION = _QuantReloadDefinition(
     AscendW8A8DynamicFusedMoEMethod,
@@ -194,6 +211,29 @@ _W4A8_ASCEND_DEFINITION = _QuantReloadDefinition(
     },
 )
 
+
+def _mxfp4_bytes(weight: torch.Tensor) -> torch.Tensor:
+    # Both FP4 values in each checkpoint byte must survive the transfer.
+    return weight.view(torch.uint8)
+
+
+def _mxfp4_scale(scale: torch.Tensor) -> torch.Tensor:
+    # Match the load-time scale pairs, including the last odd down-projection TP group.
+    if scale.shape[-1] % 2:
+        scale = torch.nn.functional.pad(scale.view(torch.uint8), (0, 1))
+    return scale.view(torch.float8_e8m0fnu).unflatten(-1, (-1, 2))
+
+
+_DS_MXFP4_DEFINITION = _QuantReloadDefinition(
+    AscendW4A8MXFPDSDynamicFusedMoEMethod,
+    {
+        "w13_weight": _WeightBuilder(_gate_up("weight"), _mxfp4_bytes),
+        "w2_weight": _WeightBuilder(_down_proj("weight", shard=True), _mxfp4_bytes),
+        "w13_weight_scale": _WeightBuilder(_gate_up("weight_scale"), _mxfp4_scale),
+        "w2_weight_scale": _WeightBuilder(_down_proj("weight_scale", shard=True), _mxfp4_scale),
+    },
+)
+
 # Checked in this order by _find_reload_definition().
 _RELOAD_DEFINITIONS: tuple[_QuantReloadDefinition, ...] = (
     _UNQUANTIZED_DEFINITION,
@@ -205,8 +245,13 @@ _RELOAD_DEFINITIONS: tuple[_QuantReloadDefinition, ...] = (
 def _find_reload_definition(routed_layer: torch.nn.Module) -> _QuantReloadDefinition:
     """Pick the reload definition matching a routed-experts layer's quant method."""
     method = getattr(routed_layer.quant_method, "quant_method", routed_layer.quant_method)
-    if _W8A8_DYNAMIC_DEFINITION.matches(method) and getattr(routed_layer, "fused_w1_scale_list", None) is not None:
-        return _W8A8_FUSED_DEFINITION
+    if _W8A8_DYNAMIC_DEFINITION.matches(method):
+        if getattr(method, "use_stacked_eplb_weights", False):
+            return _W8A8_STACKED_DEFINITION
+        if getattr(routed_layer, "fused_w1_scale_list", None) is not None:
+            return _W8A8_FUSED_DEFINITION
+    if _DS_MXFP4_DEFINITION.matches(method) and hasattr(routed_layer, "w13_weight_list"):
+        return _DS_MXFP4_DEFINITION
     for definition in _RELOAD_DEFINITIONS:
         if definition.matches(method):
             return definition

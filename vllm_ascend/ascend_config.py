@@ -1342,8 +1342,8 @@ class AscendConfig:
             # during graph warmup when enable_npugraph_ex is False.
             self.ascend_compilation_config.enable_npugraph_ex = False
 
-        if vc.parallel_config.enable_fault_tolerance and is_950():
-            logger.warning_once("[FT] Fault-tolerant scale-down is not supported on Ascend 950 (A5).")
+        if vc.parallel_config.enable_fault_tolerance and is_950() and self.enable_fused_mc2:
+            logger.warning_once("[FT] Ascend 950 (A5) scale_down requires enable_fused_mc2=0.")
         return self
 
     def _derive_eplb_config(self, vllm_config: VllmConfig) -> None:

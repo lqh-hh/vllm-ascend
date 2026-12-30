@@ -28,6 +28,7 @@ from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, draft_megamoe_requires_mxfp, use_cann_megamoe
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
@@ -179,7 +180,17 @@ class AscendW8A8DynamicFusedMoEMethod(AscendMoEScheme):
 
     def __init__(self):
         vllm_config = get_current_vllm_config()
-        self.use_expert_weight_list = vllm_config.parallel_config.enable_eplb is True
+        parallel = vllm_config.parallel_config
+        # TODO: Drop this ND fallback once fused W8A8 GMM supports the
+        # per-expert NZ list used by EPLB on these devices.
+        self.use_stacked_eplb_weights = (
+            parallel.enable_eplb is True
+            and parallel.enable_fault_tolerance is True
+            and self.quant_type == QuantType.W8A8
+            and get_current_hardware_profile().supports(HardwareCapability.FT_W8A8_STACKED_WEIGHTS)
+            and not get_ascend_config().enable_fused_mc2
+        )
+        self.use_expert_weight_list = parallel.enable_eplb is True and not self.use_stacked_eplb_weights
         self.in_dtype = vllm_config.model_config.dtype
         try:
             device_group = get_mc2_group().device_group
@@ -298,9 +309,8 @@ class AscendW8A8DynamicFusedMoEMethod(AscendMoEScheme):
     def process_weights_after_loading(self, layer):
         layer.w13_weight.data = transpose_expert_weight_last_two_dims(layer.w13_weight.data)
         layer.w2_weight.data = transpose_expert_weight_last_two_dims(layer.w2_weight.data)
-        # TODO(zzzzwwjj): Currently, `torch_npu.npu_grouped_matmul_swiglu_quant`
-        # can only support weight nz.
-        if self.quant_type == QuantType.W8A8:
+        # The fused GMM reads NZ. Stacked EPLB reload writes the original ND slots in place.
+        if self.quant_type == QuantType.W8A8 and not self.use_stacked_eplb_weights:
             layer.w13_weight.data = torch_npu.npu_format_cast(layer.w13_weight.data, ACL_FORMAT_FRACTAL_NZ)
             layer.w2_weight.data = torch_npu.npu_format_cast(layer.w2_weight.data, ACL_FORMAT_FRACTAL_NZ)
         layer.w13_weight_scale.data = flatten_expert_dims(layer.w13_weight_scale.data)
@@ -448,7 +458,7 @@ class AscendW8A8DynamicFusedMoEMethod(AscendMoEScheme):
         layer = mlp_compute_input.layer
         w1, w1_scale, _, _ = self._get_mlp_weights(layer)
         activation = mlp_compute_input.activation
-        fusion = mlp_compute_input.fusion
+        fusion = mlp_compute_input.fusion and not self.use_stacked_eplb_weights
         is_swigluoai_uninterleave = activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE
         is_mc2 = _EXTRA_CTX.moe_comm_type == MoECommType.MC2
 
@@ -475,7 +485,7 @@ class AscendW8A8DynamicFusedMoEMethod(AscendMoEScheme):
         # The following 2 branches are prepared to those who choose to not use grouped_matmul_swiglu_quant, it will be
         # deleted after grouped_matmul_swiglu_quant is the default option. For now, when fusion_ops_gmmswigluquant is
         # set to false, grouped_matmul_swiglu_quant won't be used.
-        elif is_mc2:
+        elif is_mc2 and not self.use_stacked_eplb_weights:
             # For those who choose to not use grouped_matmul_swiglu_quant and in decode stage,
             # use gmm1 + dequant_swiglu_quant instead. This path will double the memory of activation tensor.
             # This branch will be deleted when grouped_matmul_swiglu_quant supports swigluoai_uninterleave
@@ -510,8 +520,7 @@ class AscendW8A8DynamicFusedMoEMethod(AscendMoEScheme):
                 )
             hidden_states, swiglu_out_scale = torch.ops._C_ascend.npu_dequant_swiglu_quant(**dequant_swiglu_kwargs)
         else:
-            # For those who choose to not use grouped_matmul_swiglu_quant and in prefill stage,
-            # use gmm1 + activation + quant instead.
+            # Stacked ND experts use the same unfused GMM as prefill.
             hidden_states = self.apply_gmm1(mlp_compute_input)
             if is_swigluoai_uninterleave:
                 hidden_states = torch_npu.npu_clipped_swiglu(
@@ -522,7 +531,7 @@ class AscendW8A8DynamicFusedMoEMethod(AscendMoEScheme):
                     bias=mlp_compute_input.swiglu_beta,
                 )
                 hidden_states, swiglu_out_scale = self.apply_act_quant(mlp_compute_input, hidden_states)
-            elif HAS_TRITON:
+            elif HAS_TRITON and not self.use_stacked_eplb_weights:
                 from vllm_ascend.ops.triton.activation.swiglu_quant import swiglu_quant
 
                 hidden_states, swiglu_out_scale = swiglu_quant(

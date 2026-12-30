@@ -22,8 +22,8 @@ from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm_ascend.worker.sentinel.eplb_quant_schemes import (
     _MOE_WEIGHT_NAMES,
     _WANTED_SUFFIXES,
-    _cast_weights_to_nz,
     _find_reload_definition,
+    _prepare_weight_stack,
     _QuantReloadDefinition,
     _WeightBuilder,
 )
@@ -154,11 +154,10 @@ def _reload_expert_stack(
     with ThreadPoolExecutor(max_workers=min(len(layer_experts), _GATHER_MAX_WORKERS)) as pool:
         converted_experts = list(pool.map(convert_expert, layer_experts))
 
-    # Device phase: one H2D copy and one NZ cast per weight tensor, converted
-    # to the destination dtype (int8 weights, int64 bit scales, fp32).
+    # One H2D transfer per attribute, with the same layout as the initial load.
     first_layer = routed_layers[layer_experts[0][0]]
     first_slot = local_slots[layer_experts[0]]
-    device_tensors: dict[str, torch.Tensor] = {}
+    device_tensors: dict[str, torch.Tensor | list[torch.Tensor]] = {}
     for weight_name in reload_definition.pipelines:
         slot_list = getattr(first_layer, f"{weight_name}_list", None)
         if slot_list is not None:
@@ -166,9 +165,10 @@ def _reload_expert_stack(
         else:
             destination = getattr(first_layer, weight_name).data[first_slot]
         stacked = torch.stack([expert[weight_name] for expert in converted_experts])
-        device_tensors[weight_name] = stacked.to(device=destination.device, dtype=destination.dtype)
-    for weight_name in _MOE_WEIGHT_NAMES:
-        device_tensors[weight_name] = _cast_weights_to_nz(reload_definition, device_tensors[weight_name])
+        if weight_name in _MOE_WEIGHT_NAMES:
+            device_tensors[weight_name] = _prepare_weight_stack(reload_definition, stacked, destination)
+        else:
+            device_tensors[weight_name] = stacked.to(device=destination.device, dtype=destination.dtype)
 
     # Scatter phase: non-blocking copies drained by one sync.
     for i, layer_expert in enumerate(layer_experts):

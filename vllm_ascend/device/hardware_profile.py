@@ -74,6 +74,10 @@ class HardwareCapability(Enum):
     CANN_MEGAMOE = auto()
     # Allow A5 MegaMoe's MXFP-only path and its A5-specific calling conventions.
     CANN_MEGAMOE_MXFP = auto()
+    # Non-fused MC2 needs writable ND expert slots for W8A8 fault recovery.
+    FT_W8A8_STACKED_WEIGHTS = auto()
+    # MC2 scale-down must resume the surviving communicators and clear the retained window.
+    FT_MC2_WINDOW_RESET = auto()
     # Allow the bundled Ascend DeepGEMM MegaMoE kernel for MXFP4 routed experts.
     DEEPGEMM_MEGA_MOE = auto()
     # Fuse the shared expert into the MegaMoe operator (enable_fused_mc2=3).
@@ -601,6 +605,8 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.SCATTER_ND_FP8_CACHE_STORE,
                     HardwareCapability.CANN_MEGAMOE,
                     HardwareCapability.CANN_MEGAMOE_MXFP,
+                    HardwareCapability.FT_W8A8_STACKED_WEIGHTS,
+                    HardwareCapability.FT_MC2_WINDOW_RESET,
                     HardwareCapability.DEEPGEMM_MEGA_MOE,
                     HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
                     HardwareCapability.DEVICE_LENGTH_FLASH_ATTN,

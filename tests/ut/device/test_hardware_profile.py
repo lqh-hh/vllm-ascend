@@ -120,6 +120,8 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.SCATTER_ND_FP8_CACHE_STORE,
             HardwareCapability.CANN_MEGAMOE,
             HardwareCapability.CANN_MEGAMOE_MXFP,
+            HardwareCapability.FT_W8A8_STACKED_WEIGHTS,
+            HardwareCapability.FT_MC2_WINDOW_RESET,
             HardwareCapability.DEEPGEMM_MEGA_MOE,
             HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
             HardwareCapability.CHUNKED_PREFILL_PHASE_SPLIT,

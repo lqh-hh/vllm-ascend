@@ -9,11 +9,13 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch_npu
+from torch.distributed import distributed_c10d
 from vllm.config import LoadConfig, ModelConfig
 from vllm.distributed.eplb.eplb_state import EplbModelState
 from vllm.distributed.parallel_state import (
     get_dp_group,
     get_ep_group,
+    get_eplb_group,
     get_tp_group,
 )
 from vllm.distributed.utils import set_gloo_backend_timeout
@@ -39,7 +41,10 @@ from vllm_ascend.ascend_forward_context import (
 )
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.distributed.device_communicators.pyhccl_wrapper import clear_hccl_buffer
 from vllm_ascend.distributed.eplb.eplb_state import refresh_model_routing_tables
+from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.platform import NPUPlatform
 from vllm_ascend.worker.sentinel import WorkerRecoveryResult, mooncake_recovery
 from vllm_ascend.worker.sentinel.eplb_redistribute import (
@@ -175,13 +180,41 @@ class WorkerSentinel(GPUWorkerSentinel):
         """Report the dead-rank mask (upstream convention: 0=live, 1=dead)."""
         return {"mask": get_ep_all2all_manager().query_active_mask().tolist()}
 
-    def reset_device(self) -> None:
+    def reset_device(self, *, mc2_scale_down: bool = False) -> None:
         """Stop and restart the NPU, then rebuild the process groups."""
         NPUPlatform.set_device(self.device)
         torch_npu.npu.stop_device(self.device.index)
         torch_npu.npu.restart_device(self.device.index)
-        torch_npu.distributed.reinit_process_group(None, False)
+        if mc2_scale_down:
+            # TODO: Use a targeted torch_npu resume when available. With rebuild_link=False
+            # it resumes every group, including those waiting for a permanently lost peer.
+            # Core retires these device groups after redistribution. MC2 has its own group.
+            retiring = {get_dp_group().device_group, get_ep_group().device_group}
+            if self.worker.parallel_config.eplb_config.rebalance:
+                retiring.add(get_eplb_group().device_group)
+            device = torch.device("npu")
+            for group in tuple(distributed_c10d._pg_map):
+                if group not in retiring and device in group._device_types:
+                    group._get_backend(device).resume_hccl_comm(self.device.index)
+        else:
+            torch_npu.distributed.reinit_process_group(None, False)
         torch.npu.synchronize()
+
+    @staticmethod
+    def _clear_mc2_window() -> None:
+        # Only the rebuilt CPU groups contain survivors. All peers must stop using
+        # their windows before any clear and finish clearing before graph replay.
+        groups = [group.cpu_group for group in (get_dp_group(), get_tp_group()) if group.world_size > 1]
+        for group in groups:
+            torch.distributed.barrier(group=group)
+        mc2 = get_mc2_group()
+        backend = mc2.device_group._get_backend(torch.device("npu"))
+        name = backend.get_hccl_comm_name(mc2.rank_in_group, init_comm=False)
+        if not name:
+            raise RuntimeError("[FT] Missing MC2 communicator after HCCL resume.")
+        clear_hccl_buffer(name)
+        for group in groups:
+            torch.distributed.barrier(group=group)
 
     def retry(self, ft_request: FaultToleranceRequest):
         """Coordinate device, worker and transfer recovery before leaving quarantine."""
@@ -202,9 +235,20 @@ class WorkerSentinel(GPUWorkerSentinel):
                 return preparation
             local_kv_uce, transfer_state, recover_graphs = preparation
         self._requires_restart = True
-        self.reset_device()
+        mega_moe = use_cann_megamoe(self.worker.vllm_config)
+        mc2_scale_down = (
+            ft_request.instruction == "scale_down"
+            and not mega_moe
+            and get_current_hardware_profile().supports(HardwareCapability.FT_MC2_WINDOW_RESET)
+        )
+        if mc2_scale_down:
+            self.reset_device(mc2_scale_down=True)
+        else:
+            self.reset_device()
         super().retry(ft_request)
-        if use_cann_megamoe(self.worker.vllm_config):
+        if mc2_scale_down:
+            self._clear_mc2_window()
+        elif mega_moe:
             # Publish mask and buffer cleanup before graph replay on another stream.
             torch.npu.synchronize()
         logger.info("[FT] Recovery groups rebuilt: request_id=%s rank=%s", ft_request.request_id, self.worker.rank)
@@ -363,10 +407,6 @@ class WorkerSentinel(GPUWorkerSentinel):
 
     def _validate_scale_down_preconditions(self) -> None:
         """Validate scale-down support before the worker starts recovery."""
-        if is_950():
-            # TODO: Enable A5 scale-down once CANN supports rank masks and the shared MegaMoE buffer owner is bound.
-            raise ValueError("[FT] Fault-tolerant scale-down is not supported on Ascend 950 (A5).")
-
         config = self.worker.vllm_config
         model_runner = self.worker.model_runner
         eplb_config = self.worker.parallel_config.eplb_config
@@ -379,6 +419,9 @@ class WorkerSentinel(GPUWorkerSentinel):
 
         use_megamoe = use_cann_megamoe(config)
         if use_megamoe:
+            # TODO: Lift this restriction once the A5 MegaMoE buffer supports rank masks.
+            if is_950():
+                raise ValueError("[FT] Ascend 950 (A5) scale_down requires non-fused MC2 (enable_fused_mc2=0).")
             if not get_ep_all2all_manager().has_mega_moe_buffer:
                 raise ValueError("[FT] MegaMoe fault-tolerance buffer was not initialized during warmup.")
         else:

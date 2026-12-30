@@ -142,6 +142,8 @@ def retry_worker():
         GPUWorkerSentinel=type("Base", (), {"retry": Mock(side_effect=lambda *_: events.append("groups"))}),
         mooncake_recovery=NS(restore_kv_transfer_resources=Mock(side_effect=lambda *_: events.append("transfers"))),
         logger=Mock(),
+        HardwareCapability=NS(FT_MC2_WINDOW_RESET="window_reset"),
+        get_current_hardware_profile=lambda: NS(supports=lambda _: False),
         use_cann_megamoe=lambda _: False,
         get_dp_group=lambda: NS(dead_dp_ranks=set()),
         recover_acl_graphs=Mock(side_effect=lambda *_: events.append("graphs")),
@@ -157,7 +159,8 @@ def retry_worker():
 
     sentinel._agree_retry_and_release_transfers = Mock(side_effect=prepare)
     sentinel._release_kv_transfer_resources = Mock()
-    sentinel.reset_device = Mock(side_effect=lambda: events.append("reset"))
+    sentinel.reset_device = Mock(side_effect=lambda **_: events.append("reset"))
+    sentinel._clear_mc2_window = Mock(side_effect=lambda: events.append("clear"))
     return sentinel, ns, events
 
 
@@ -165,6 +168,7 @@ def retry_worker():
 @pytest.mark.parametrize("mode", ["hbm", "peer_hbm", "normal", "scale_down"])
 def test_recovery_stage_order(retry_worker, mode, device):
     sentinel, ns, events = retry_worker
+    ns["get_current_hardware_profile"] = lambda: NS(supports=lambda _: device == "A5")
 
     def prepare(_):
         events.append("prepare")
@@ -178,7 +182,7 @@ def test_recovery_stage_order(retry_worker, mode, device):
         else WorkerRecoveryResult(reset_prefix_cache=mode == "hbm", kv_transfer_recovered=True)
     )
     assert events == (
-        ["reset", "groups"]
+        ["reset", "groups"] + (["clear"] if device == "A5" else [])
         if mode == "scale_down"
         else ["prepare", "reset", "groups", "transfers"] + ([] if device == "A3" and mode == "normal" else ["graphs"])
     )
